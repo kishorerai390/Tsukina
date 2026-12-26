@@ -56,6 +56,7 @@ class TsukinaBot(commands.Bot):
             "tsukina.cogs.welcome",
             "tsukina.cogs.tickets",
             "tsukina.cogs.leveling",
+            "tsukina.cogs.suggestions",
         ]
 
         for extension in extensions:

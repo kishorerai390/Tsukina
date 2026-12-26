@@ -279,6 +279,61 @@ CREATE TABLE IF NOT EXISTS level_rewards (
     role_id INTEGER NOT NULL,
     PRIMARY KEY (guild_id, level)
 );
+
+CREATE TABLE IF NOT EXISTS suggestion_configs (
+    guild_id INTEGER PRIMARY KEY,
+    suggestion_channel_id INTEGER,
+    review_channel_id INTEGER,
+    staff_role_id INTEGER,
+    notify_author INTEGER NOT NULL DEFAULT 1,
+    allow_voting INTEGER NOT NULL DEFAULT 1,
+    allow_edit_pending INTEGER NOT NULL DEFAULT 1,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS suggestions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    staff_id INTEGER,
+    staff_response TEXT,
+    channel_id INTEGER,
+    message_id INTEGER,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_suggestions_guild_status
+ON suggestions(guild_id, status, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_suggestions_guild_author
+ON suggestions(guild_id, author_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS suggestion_votes (
+    suggestion_id INTEGER NOT NULL,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    vote INTEGER NOT NULL CHECK (vote IN (1, -1)),
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (suggestion_id, user_id),
+    FOREIGN KEY (suggestion_id) REFERENCES suggestions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS suggestion_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    suggestion_id INTEGER NOT NULL,
+    guild_id INTEGER NOT NULL,
+    actor_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    details TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (suggestion_id) REFERENCES suggestions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_suggestion_history_lookup
+ON suggestion_history(guild_id, suggestion_id, id ASC);
 """
 
 class Database:
@@ -331,6 +386,13 @@ class Database:
             if "status" not in t_cols:
                 await self.connection.execute(
                     "ALTER TABLE ticket_transcripts ADD COLUMN status TEXT NOT NULL DEFAULT 'GENERATED'"
+                )
+            s_cur = await self.connection.execute("PRAGMA table_info(suggestion_configs)")
+            s_cols = {row["name"] for row in await s_cur.fetchall()}
+            await s_cur.close()
+            if "staff_role_id" not in s_cols:
+                await self.connection.execute(
+                    "ALTER TABLE suggestion_configs ADD COLUMN staff_role_id INTEGER"
                 )
             await self.connection.commit()
 
