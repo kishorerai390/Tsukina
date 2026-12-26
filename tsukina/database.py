@@ -334,6 +334,28 @@ CREATE TABLE IF NOT EXISTS suggestion_history (
 
 CREATE INDEX IF NOT EXISTS idx_suggestion_history_lookup
 ON suggestion_history(guild_id, suggestion_id, id ASC);
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    channel_id INTEGER,
+    message TEXT NOT NULL,
+    due_at REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT,
+    claimed_at REAL,
+    delivered_at REAL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_reminders_due
+ON reminders(status, due_at, next_attempt_at);
+
+CREATE INDEX IF NOT EXISTS idx_reminders_user
+ON reminders(user_id, guild_id, status);
 """
 
 class Database:
