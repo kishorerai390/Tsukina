@@ -356,6 +356,30 @@ ON reminders(status, due_at, next_attempt_at);
 
 CREATE INDEX IF NOT EXISTS idx_reminders_user
 ON reminders(user_id, guild_id, status);
+
+CREATE TABLE IF NOT EXISTS marriages (
+    guild_id INTEGER NOT NULL,
+    user_a INTEGER NOT NULL,
+    user_b INTEGER NOT NULL,
+    married_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, user_a),
+    UNIQUE (guild_id, user_b)
+);
+
+CREATE TABLE IF NOT EXISTS friendships (
+    guild_id INTEGER NOT NULL,
+    user_a INTEGER NOT NULL,
+    user_b INTEGER NOT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, user_a, user_b)
+);
+
+CREATE TABLE IF NOT EXISTS guild_prefixes (
+    guild_id INTEGER PRIMARY KEY,
+    prefix TEXT NOT NULL,
+    updated_by INTEGER,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 class Database:

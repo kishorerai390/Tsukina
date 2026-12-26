@@ -10,6 +10,7 @@ from discord.ext import commands, tasks
 
 from tsukina.core.cooldowns import scoped_cooldown
 from tsukina.services.leveling_service import LevelingService
+from tsukina.services.prefix_service import PrefixService
 from tsukina.services.reminder_service import ReminderService, parse_duration
 from tsukina.ui.embeds import (
     CYBER_VOID_ACCENT,
@@ -101,6 +102,7 @@ class Utility(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.service = ReminderService(bot.db)  # type: ignore[attr-defined]
+        self.prefix_service: PrefixService = getattr(bot, "prefix_service", PrefixService(bot.db))  # type: ignore[attr-defined]
 
     async def cog_load(self) -> None:
         if not self.reminder_loop.is_running():
@@ -235,3 +237,50 @@ class Utility(commands.Cog):
         except Exception:
             pass
         await ctx.send(embed=build_userinfo_embed(target, level=level, xp=xp))
+
+    @commands.hybrid_group(name="prefix", description="View or configure this server's command prefix.", fallback="view")
+    @commands.guild_only()
+    async def prefix(self, ctx: commands.Context) -> None:
+        assert ctx.guild is not None
+        current = await self.prefix_service.get_prefix(ctx.guild.id)
+        embed = cyber_embed(
+            f"Server Prefix — {ctx.guild.name}",
+            f"**Current Prefix:** `{current}`\n**Default Prefix:** `{self.prefix_service.default_prefix}`",
+            color=CYBER_VOID_PRIMARY,
+            footer="TSUKINA • CONFIGURATION",
+        )
+        await ctx.send(embed=embed)
+
+    @prefix.command(name="set", description="Set a custom command prefix for this server (1-5 chars).")
+    @commands.guild_only()
+    @commands.has_permissions(manage_guild=True)
+    async def prefix_set(self, ctx: commands.Context, new_prefix: str) -> None:
+        assert ctx.guild is not None
+        try:
+            old_p, new_p = await self.prefix_service.set_prefix(ctx.guild.id, new_prefix, ctx.author.id)
+        except ValueError as exc:
+            await ctx.send(
+                embed=error_embed("Invalid Prefix", str(exc), footer="TSUKINA • CONFIGURATION"),
+                ephemeral=True,
+            )
+            return
+        embed = success_embed(
+            "Prefix Updated",
+            f"**Old Prefix:** `{old_p}`\n**New Prefix:** `{new_p}`",
+            footer="TSUKINA • CONFIGURATION",
+        )
+        await ctx.send(embed=embed)
+
+    @prefix.command(name="reset", description="Reset this server's command prefix to the default.")
+    @commands.guild_only()
+    @commands.has_permissions(manage_guild=True)
+    async def prefix_reset(self, ctx: commands.Context) -> None:
+        assert ctx.guild is not None
+        old_p = await self.prefix_service.reset_prefix(ctx.guild.id)
+        default_p = self.prefix_service.default_prefix
+        embed = success_embed(
+            "Prefix Reset",
+            f"**Old Prefix:** `{old_p}`\n**Current Prefix:** `{default_p}`",
+            footer="TSUKINA • CONFIGURATION",
+        )
+        await ctx.send(embed=embed)

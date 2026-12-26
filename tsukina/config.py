@@ -54,7 +54,7 @@ class Config:
         if not prefix or len(prefix) > 5:
             raise ValueError("DEFAULT_PREFIX must be 1-5 characters.")
 
-        port = int(os.getenv("DASHBOARD_PORT", "8080"))
+        port = int(os.getenv("PORT") or os.getenv("DASHBOARD_PORT", "10000"))
 
         if not 1 <= port <= 65535:
             raise ValueError("DASHBOARD_PORT is invalid.")
@@ -73,7 +73,7 @@ class Config:
             dev_guild_id=optional_int("DEV_GUILD_ID"),
             database_path=database_path,
             dashboard_host=os.getenv(
-                "DASHBOARD_HOST", "127.0.0.1"
+                "DASHBOARD_HOST", "0.0.0.0"
             ),
             dashboard_port=port,
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),

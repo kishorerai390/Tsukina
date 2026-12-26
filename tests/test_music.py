@@ -1,0 +1,587 @@
+"""Tests for Phase 19.2 Music System."""
+
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import discord
+import pytest
+from discord.ext import commands
+
+from tsukina.cogs.music.cog import Music, MusicPlayerView
+from tsukina.services.music_service import MusicService, Track
+
+
+@pytest.mark.asyncio
+async def test_music_service_queue_loop_volume_and_isolation() -> None:
+    svc = MusicService()
+    t1 = Track("Song 1", "https://s1", "https://w1", 120, 10)
+    t2 = Track("Song 2", "https://s2", "https://w2", 180, 10)
+
+    await asyncio.gather(svc.enqueue(1, t1), svc.enqueue(1, t2))
+    assert len(svc.get_state(1).queue) == 2
+    assert len(svc.get_state(2).queue) == 0  # guild isolation
+
+    assert await svc.pop_next(1) == t1
+    await svc.set_loop(1, "track")
+    assert await svc.pop_next(1) == t1  # track loop
+
+    await svc.set_loop(1, "queue")
+    assert await svc.pop_next(1) == t2
+    assert t1 in svc.get_state(1).queue  # queue loop
+
+    await svc.set_loop(1, "off")
+    assert await svc.remove_at(1, 1) == t1
+    with pytest.raises(IndexError):
+        await svc.remove_at(1, 99)
+
+    assert await svc.set_volume(1, 150) == 1.5
+    with pytest.raises(ValueError):
+        await svc.set_volume(1, 250)
+    with pytest.raises(ValueError):
+        await svc.set_loop(1, "invalid")
+
+    await svc.cleanup(1)
+    assert len(svc.get_state(1).queue) == 0
+    assert svc.get_state(1).current is None
+
+
+@pytest.mark.asyncio
+async def test_music_cog_registration_permissions_and_provider_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LAVALINK_ENABLED", "false")
+    intents = discord.Intents.default()
+    bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+    await bot.load_extension("tsukina.cogs.music")
+    cog = bot.get_cog("Music")
+    assert isinstance(cog, Music)
+
+    music_group = bot.get_command("music")
+    assert isinstance(music_group, commands.HybridGroup)
+    assert len(bot.tree.get_commands()) == 1  # only /music top-level slash command
+
+    for sub in (
+        "play", "search", "pause", "resume", "skip", "stop", "disconnect",
+        "nowplaying", "queue", "previous", "remove", "clear", "shuffle",
+        "loop", "volume", "replay", "247",
+    ):
+        assert music_group.get_command(sub) is not None
+
+    for shortcut in ("play", "search", "pause", "resume", "skip", "stop", "queue", "volume", "nowplaying"):
+        assert bot.get_command(shortcut) is not None
+
+    # MusicPlayerView voice-channel authorization
+    view = MusicPlayerView(cog, guild_id=1)
+    intr_bad = MagicMock(spec=discord.Interaction)
+    intr_bad.guild = MagicMock(voice_client=MagicMock(channel=MagicMock(id=100)))
+    intr_bad.user = MagicMock(spec=discord.Member, voice=MagicMock(channel=MagicMock(id=200)))
+    intr_bad.response = MagicMock(send_message=AsyncMock())
+    assert await view.interaction_check(intr_bad) is False
+
+    view.message = MagicMock(edit=AsyncMock())
+    await view.on_timeout()
+    assert all(isinstance(c, discord.ui.Button) and c.disabled for c in view.children)
+
+    # Provider failure handled gracefully
+    with patch("asyncio.to_thread", side_effect=RuntimeError("HTTP 400")):
+        with pytest.raises(RuntimeError):
+            await cog.service.resolve_track("test", 1)
+
+    await bot.close()
+
+
+def test_ffmpeg_before_options_and_track_headers() -> None:
+    from tsukina.cogs.music.cog import build_ffmpeg_before_options
+
+    base = build_ffmpeg_before_options(None)
+    assert "-reconnect 1" in base
+    assert "-user_agent" not in base
+
+    opts = build_ffmpeg_before_options({"User-Agent": "Mozilla/5.0", "Referer": "https://www.youtube.com/"})
+    assert '-user_agent "Mozilla/5.0"' in opts
+    assert '-headers "Referer: https://www.youtube.com/\\r\\n"' in opts
+
+    t = Track("T", "https://s", "https://w", 10, 1, http_headers={"User-Agent": "UA"})
+    assert t.http_headers == {"User-Agent": "UA"}
+
+
+def test_lavalink_node_config_failover_and_redaction() -> None:
+    from tsukina.services.lavalink_service import (
+        LavalinkNodeConfig,
+        LavalinkNodeManager,
+        load_lavalink_nodes_from_env,
+    )
+
+    with pytest.raises(ValueError):
+        LavalinkNodeConfig(identifier="n1", host="", port=2333, password="secret")
+    with pytest.raises(ValueError):
+        LavalinkNodeConfig(identifier="n1", host="localhost", port=99999, password="secret")
+
+    nodes = load_lavalink_nodes_from_env(
+        {
+            "LAVALINK_ENABLED": "true",
+            "LAVALINK_NODE_1_HOST": "127.0.0.1",
+            "LAVALINK_NODE_1_PORT": "2333",
+            "LAVALINK_NODE_1_PASSWORD": "super-secret-password",
+            "LAVALINK_NODE_1_IDENTIFIER": "primary",
+            "LAVALINK_NODE_2_HOST": "127.0.0.2",
+            "LAVALINK_NODE_2_PORT": "2334",
+            "LAVALINK_NODE_2_PASSWORD": "backup-password",
+            "LAVALINK_NODE_2_IDENTIFIER": "backup",
+        }
+    )
+    assert len(nodes) == 2
+
+    mgr = LavalinkNodeManager()
+    mgr.register_nodes(nodes)
+    mgr.mark_connected("primary")
+    mgr.mark_connected("backup")
+
+    assigned = mgr.assign_guild(100)
+    assert assigned is not None and assigned.config.identifier == "primary"
+
+    # Simulate primary disconnect -> failover to backup
+    affected = mgr.mark_disconnected("primary", "Connection lost")
+    assert affected == [100]
+    new_node = mgr.failover_guild(100, "primary")
+    assert new_node is not None and new_node.config.identifier == "backup"
+
+    diag = mgr.diagnostics()
+    assert len(diag) == 2
+    assert "super-secret-password" not in str(diag)
+    assert "backup-password" not in str(diag)
+
+
+@pytest.mark.asyncio
+async def test_wavelink_backend_selection_and_pool_connect() -> None:
+    intents = discord.Intents.default()
+    bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+    cog = Music(bot)
+
+    # Default fallback when no Lavalink nodes are connected
+    assert cog.active_backend() == "yt-dlp"
+
+    from tsukina.services.lavalink_service import LavalinkNodeConfig
+
+    cog.node_manager.register_nodes([LavalinkNodeConfig("primary", "127.0.0.1", 2333, "secret")])
+    with patch("wavelink.Pool.connect", new=AsyncMock()) as mock_connect:
+        connected = await cog.node_manager.connect_all(bot)
+        assert connected == 1
+        mock_connect.assert_awaited_once()
+    assert cog.active_backend() == "lavalink"
+
+    cog.node_manager.mark_disconnected("primary", "offline")
+    assert cog.active_backend() == "yt-dlp"
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_lavalink_playback_and_track_end_advancement() -> None:
+    intents = discord.Intents.default()
+    bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+    cog = Music(bot)
+
+    from tsukina.services.lavalink_service import LavalinkNodeConfig
+
+    cog.node_manager.register_nodes([LavalinkNodeConfig("primary", "127.0.0.1", 2333, "secret")])
+    cog.node_manager.mark_connected("primary")
+    assert cog.active_backend() == "lavalink"
+
+    # Mock wavelink.Player and track_end advancement
+    next_track = MagicMock(title="Next Song")
+    player = MagicMock()
+    player.guild = MagicMock(id=1)
+    player.queue = MagicMock(is_empty=False)
+    player.queue.get.return_value = next_track
+    player.play = AsyncMock()
+
+    payload = MagicMock(player=player, track=MagicMock(title="Prev Song"))
+    await cog.on_wavelink_track_end(payload)
+    player.play.assert_awaited_once_with(next_track)
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_minimal_animated_player_ui_and_gif_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tsukina.cogs.music.cog import Music, MusicPlayerView, get_music_banner_gif_url
+
+    monkeypatch.delenv("MUSIC_BANNER_GIF_URL", raising=False)
+    assert get_music_banner_gif_url() is None
+
+    monkeypatch.setenv("MUSIC_BANNER_GIF_URL", "not-a-url")
+    assert get_music_banner_gif_url() is None
+
+    monkeypatch.setenv("MUSIC_BANNER_GIF_URL", "https://example.com/banner.gif")
+    assert get_music_banner_gif_url() == "https://example.com/banner.gif"
+
+    track = Track(
+        title="Test Song",
+        stream_url="https://example.com/stream",
+        webpage_url="https://example.com/watch",
+        duration=200,
+        requester_id=42,
+        source="Youtube",
+    )
+    embed = Music._nowplaying_embed(track, queue_len=2, loop_mode="queue", elapsed_sec=50, volume=100)
+    assert embed.image.url == "https://example.com/banner.gif"
+    assert embed.thumbnail.url is None
+    assert "0:50 / 3:20" in (embed.description or "")
+
+    intents = discord.Intents.default()
+    bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+    cog = Music(bot)
+    view = MusicPlayerView(cog, guild_id=1)
+    labels = [c.label for c in view.children if isinstance(c, discord.ui.Button)]
+    for expected in ("Previous", "Pause/Resume", "Skip", "Stop", "Queue", "Volume", "Loop", "Shuffle"):
+        assert expected in labels
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_spotify_url_validation_pagination_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tsukina.services.spotify_service import SpotifyError, SpotifyService, extract_playlist_id
+
+    assert extract_playlist_id("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc") == "37i9dQZF1DXcBWIGoYBM5M"
+    assert extract_playlist_id("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M") == "37i9dQZF1DXcBWIGoYBM5M"
+    assert extract_playlist_id("https://example.com/not-spotify") is None
+    assert extract_playlist_id("") is None
+
+    class FakeResp:
+        def __init__(self, status: int, data: dict, headers: dict | None = None) -> None:
+            self.status = status
+            self._data = data
+            self.headers = headers or {}
+
+        async def json(self) -> dict:
+            return self._data
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeSession:
+        def __init__(self, responses: list[FakeResp]) -> None:
+            self._responses = responses
+            self.urls: list[str] = []
+
+        def post(self, url: str, **kwargs):
+            self.urls.append(url)
+            return self._responses.pop(0)
+
+        def get(self, url: str, **kwargs):
+            self.urls.append(url)
+            return self._responses.pop(0)
+
+    # OAuth 401 error
+    svc_auth_err = SpotifyService(client_id="id", client_secret="sec")
+    with pytest.raises(SpotifyError) as exc_info:
+        await svc_auth_err.fetch_playlist("37i9dQZF1DXcBWIGoYBM5M", session=FakeSession([FakeResp(401, {})]))
+    assert exc_info.value.status_code == 401
+
+    # Pagination + 429 Retry-After + local/unavailable/duplicate items
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    svc = SpotifyService(client_id="id", client_secret="sec")
+    session = FakeSession([
+        FakeResp(200, {"access_token": "tok", "expires_in": 3600}),
+        FakeResp(429, {}, headers={"Retry-After": "0.1"}),
+        FakeResp(200, {
+            "id": "PL1234567890",
+            "name": "Cyber Mix",
+            "owner": {"display_name": "Tsukina"},
+            "images": [{"url": "https://img.example.com/cover.jpg"}],
+            "external_urls": {"spotify": "https://open.spotify.com/playlist/PL1234567890"},
+            "tracks": {"total": 3},
+        }),
+        FakeResp(200, {
+            "items": [
+                {"is_local": False, "track": {"id": "1", "name": "Song A", "artists": [{"name": "Artist 1"}], "album": {"name": "Alb"}, "duration_ms": 180000, "is_playable": True}},
+                {"is_local": True, "track": {"id": None, "name": "Local", "artists": [], "album": {"name": ""}, "duration_ms": 1000}},
+            ],
+            "next": "https://api.spotify.com/v1/playlists/PL1234567890/items?offset=2",
+        }),
+        FakeResp(200, {
+            "items": [
+                {"is_local": False, "track": {"id": "2", "name": "Song B", "artists": [{"name": "Artist 2"}], "album": {"name": "Alb2"}, "duration_ms": 200000, "is_playable": False}},
+            ],
+            "next": None,
+        }),
+    ])
+    pl = await svc.fetch_playlist("PL1234567890", session=session)
+    assert pl.name == "Cyber Mix"
+    assert pl.cover_url == "https://img.example.com/cover.jpg"
+    assert len(pl.items) == 3
+    assert any("/playlists/PL1234567890/items" in u for u in session.urls)
+
+
+@pytest.mark.asyncio
+async def test_spotify_import_queue_ordering_cancellation_and_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tsukina.cogs.music.cog import Music, SpotifyImportCancelView, SpotifyImportConfirmView
+    from tsukina.services.spotify_service import SpotifyPlaylist, SpotifyTrackItem
+
+    monkeypatch.setenv("LAVALINK_ENABLED", "false")
+    intents = discord.Intents.default()
+    bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+    cog = Music(bot)
+
+    # Empty playlist
+    cog.spotify.fetch_playlist = AsyncMock(
+        return_value=SpotifyPlaylist("PL1234567890", "Empty", "Owner", "https://open.spotify.com/playlist/PL1234567890", None, 0, [])
+    )
+    ctx = MagicMock()
+    ctx.guild = MagicMock(id=10)
+    ctx.author = MagicMock(id=99)
+    ctx.send = AsyncMock()
+    await cog._cmd_import(ctx, "https://open.spotify.com/playlist/PL1234567890")
+    assert "Empty Playlist" in ctx.send.call_args.kwargs["embed"].title
+
+    # Queue ordering + duplicate/local skip + search failure + multi-guild isolation
+    items = [
+        SpotifyTrackItem("First", "Artist A", "Alb", 120000, False, True),
+        SpotifyTrackItem("First", "Artist A", "Alb", 120000, False, True),  # duplicate
+        SpotifyTrackItem("Local", "Artist L", "Alb", 120000, True, True),   # local
+        SpotifyTrackItem("FailTrack", "Artist F", "Alb", 120000, False, True),
+        SpotifyTrackItem("Second", "Artist B", "Alb", 150000, False, True),
+    ]
+    cog.spotify.fetch_playlist = AsyncMock(
+        return_value=SpotifyPlaylist("PL1234567890", "Mix", "Owner", "https://open.spotify.com/playlist/PL1234567890", "https://img/c.jpg", 5, items)
+    )
+
+    async def fake_resolve(query: str, requester_id: int) -> Track:
+        if "FailTrack" in query:
+            raise RuntimeError("No match")
+        return Track(query, "https://s", "https://w", 120, requester_id, "yt-dlp")
+
+    cog.service.resolve_track = fake_resolve  # type: ignore[method-assign]
+    cog.active_backend = lambda: "yt-dlp"  # type: ignore[method-assign]
+
+    confirm_view = SpotifyImportConfirmView(99)
+    confirm_view.confirmed = True
+    confirm_view.wait = AsyncMock()
+    cancel_view = SpotifyImportCancelView(99)
+
+    monkeypatch.setattr("tsukina.cogs.music.cog.SpotifyImportConfirmView", lambda uid: confirm_view)
+    monkeypatch.setattr("tsukina.cogs.music.cog.SpotifyImportCancelView", lambda uid: cancel_view)
+
+    msg = MagicMock(edit=AsyncMock())
+    ctx.send = AsyncMock(return_value=msg)
+    await cog._cmd_import(ctx, "https://open.spotify.com/playlist/PL1234567890")
+
+    q10 = list(cog.service.get_state(10).queue)
+    assert [t.title for t in q10] == ["First Artist A", "Second Artist B"]
+    assert len(cog.service.get_state(20).queue) == 0  # guild isolation
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_reliability_fallback_failover_and_voice_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tsukina.cogs.music.cog import Music
+    from tsukina.services.lavalink_service import LavalinkNodeConfig
+
+    monkeypatch.setenv("LAVALINK_ENABLED", "false")
+    intents = discord.Intents.default()
+    bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+    cog = Music(bot)
+
+    # 1. Lavalink exception -> yt-dlp fallback success
+    cog.active_backend = lambda: "lavalink"  # type: ignore[method-assign]
+    cog._lavalink_play = AsyncMock(side_effect=RuntimeError("node down"))  # type: ignore[method-assign]
+    vc = MagicMock(is_playing=MagicMock(return_value=False), is_paused=MagicMock(return_value=False))
+    cog._ensure_voice = AsyncMock(return_value=vc)  # type: ignore[method-assign]
+    cog.service.resolve_track = AsyncMock(return_value=Track("Fallback Song", "https://s", "https://w", 120, 1, "yt-dlp"))  # type: ignore[method-assign]
+    cog._play_next = AsyncMock()  # type: ignore[method-assign]
+
+    ctx = MagicMock()
+    ctx.guild = MagicMock(id=55)
+    ctx.author = MagicMock(id=1)
+    ctx.channel = MagicMock()
+    ctx.send = AsyncMock()
+
+    await cog._cmd_play(ctx, "fallback song")
+    assert cog._play_next.await_count == 1
+    assert any("Lavalink Unavailable" in (c.kwargs["embed"].title or "") for c in ctx.send.call_args_list)
+
+    # 2. Both backends failing
+    cog.service.resolve_track = AsyncMock(side_effect=RuntimeError("yt-dlp failed"))  # type: ignore[method-assign]
+    ctx.send.reset_mock()
+    await cog._cmd_play(ctx, "bad song")
+    assert any("Track Error" in (c.kwargs["embed"].title or "") for c in ctx.send.call_args_list)
+
+    # 3. Primary node disconnect with healthy backup vs without backup
+    n1 = LavalinkNodeConfig(identifier="n1", host="h1", port=443, password="p1")
+    n2 = LavalinkNodeConfig(identifier="n2", host="h2", port=443, password="p2")
+    cog.node_manager.register_nodes([n1, n2])
+    cog.node_manager.mark_connected("n1")
+    cog.node_manager.mark_connected("n2")
+    cog._player_messages[55] = MagicMock()
+
+    await cog.on_wavelink_node_closed(MagicMock(identifier="n1"), [])
+    assert cog.node_manager.get_best_node().config.identifier == "n2"
+    assert 55 in cog._player_messages
+
+    await cog.on_wavelink_node_closed(MagicMock(identifier="n2"), [])
+    assert cog.node_manager.get_best_node() is None
+    assert 55 not in cog._player_messages
+
+    # 4. Unexpected voice disconnect cleanup
+    bot._connection.user = MagicMock(id=999)
+    cog._player_messages[77] = MagicMock()
+    await cog.service.enqueue(77, Track("Queued", "https://s", "https://w", 100, 1, "yt-dlp"))
+    member = MagicMock(id=999, guild=MagicMock(id=77))
+    await cog.on_voice_state_update(member, MagicMock(channel=MagicMock(id=1)), MagicMock(channel=None))
+    assert 77 not in cog._player_messages
+    assert len(cog.service.get_state(77).queue) == 0
+
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_true_lavalink_node_migration_and_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    import wavelink
+    from tsukina.cogs.music.cog import Music
+    from tsukina.services.lavalink_service import LavalinkNodeConfig
+
+    monkeypatch.setenv("LAVALINK_ENABLED", "false")
+    intents = discord.Intents.default()
+    bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+    cog = Music(bot)
+
+    n1 = LavalinkNodeConfig(identifier="n1", host="h1", port=443, password="p1")
+    n2 = LavalinkNodeConfig(identifier="n2", host="h2", port=443, password="p2")
+    cog.node_manager.register_nodes([n1, n2])
+    cog.node_manager.mark_connected("n1")
+    cog.node_manager.mark_connected("n2")
+
+    new_player_1 = MagicMock(set_volume=AsyncMock(), play=AsyncMock(), pause=AsyncMock())
+    new_player_2 = MagicMock(set_volume=AsyncMock(), play=AsyncMock(), pause=AsyncMock())
+
+    ch1 = MagicMock(connect=AsyncMock(return_value=new_player_1))
+    ch2 = MagicMock(connect=AsyncMock(return_value=new_player_2))
+
+    vc1 = MagicMock(
+        node=MagicMock(identifier="n1"),
+        channel=ch1,
+        current="track_a",
+        position=42000,
+        paused=True,
+        volume=80,
+        disconnect=AsyncMock(),
+    )
+    vc2 = MagicMock(
+        node=MagicMock(identifier="n1"),
+        channel=ch2,
+        current="track_b",
+        position=15000,
+        paused=False,
+        volume=100,
+        disconnect=AsyncMock(),
+    )
+
+    g1 = MagicMock(id=101, voice_client=vc1)
+    g2 = MagicMock(id=202, voice_client=vc2)
+    monkeypatch.setattr(type(bot), "guilds", property(lambda self: [g1, g2]))
+    monkeypatch.setattr(wavelink.Pool, "nodes", {"n2": MagicMock(identifier="n2")})
+
+    await cog.service.enqueue(101, Track("Q1", "s", "w", 100, 1, "lavalink"))
+    await cog.on_wavelink_node_closed(MagicMock(identifier="n1"), [])
+
+    new_player_1.set_volume.assert_awaited_once_with(80)
+    new_player_1.play.assert_awaited_once_with("track_a", start=42000)
+    new_player_1.pause.assert_awaited_once_with(True)
+
+    new_player_2.set_volume.assert_awaited_once_with(100)
+    new_player_2.play.assert_awaited_once_with("track_b", start=15000)
+    new_player_2.pause.assert_not_awaited()
+
+    # Queue order preserved
+    assert [t.title for t in cog.service.get_state(101).queue] == ["Q1"]
+
+    # Duplicate migration prevention
+    cog._migrating_guilds.add(101)
+    assert await cog._migrate_guild_player(g1, vc1, "n2") is False
+    cog._migrating_guilds.discard(101)
+
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_migration_preserves_queue_on_voice_disconnect_and_binds_backup_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wavelink
+    from tsukina.cogs.music.cog import Music
+    from tsukina.services.lavalink_service import LavalinkNodeConfig
+
+    monkeypatch.setenv("LAVALINK_ENABLED", "false")
+    intents = discord.Intents.default()
+    bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
+    bot._connection.user = MagicMock(id=999)
+    cog = Music(bot)
+
+    n1 = LavalinkNodeConfig(identifier="n1", host="h1", port=443, password="p1")
+    n2 = LavalinkNodeConfig(identifier="n2", host="h2", port=443, password="p2")
+    cog.node_manager.register_nodes([n1, n2])
+    cog.node_manager.mark_connected("n1")
+    cog.node_manager.mark_connected("n2")
+
+    backup_node_obj = MagicMock(identifier="n2")
+    monkeypatch.setattr(wavelink.Pool, "nodes", {"n2": backup_node_obj})
+
+    bound_nodes: list[object] = []
+    new_player = MagicMock(set_volume=AsyncMock(), play=AsyncMock(), pause=AsyncMock())
+
+    def fake_player_init(client, channel, *, nodes=None):
+        bound_nodes.extend(nodes or [])
+        return new_player
+
+    monkeypatch.setattr(wavelink, "Player", fake_player_init)
+
+    async def fake_connect(*, cls=None, **kwargs):
+        return cls(bot, ch1) if cls else new_player
+
+    ch1 = MagicMock(connect=AsyncMock(side_effect=fake_connect))
+    guild = MagicMock(id=303)
+    bot_member = MagicMock(id=999, guild=guild)
+
+    async def fake_disconnect(force=True):
+        # Simulate Discord firing on_voice_state_update during migration disconnect
+        await cog.on_voice_state_update(
+            bot_member,
+            MagicMock(channel=ch1),
+            MagicMock(channel=None),
+        )
+
+    vc = MagicMock(
+        node=MagicMock(identifier="n1"),
+        channel=ch1,
+        current="track_x",
+        position=12345,
+        paused=False,
+        volume=90,
+        disconnect=AsyncMock(side_effect=fake_disconnect),
+    )
+
+    await cog.service.enqueue(303, Track("Preserved Track", "s", "w", 100, 1, "lavalink"))
+    ok = await cog._migrate_guild_player(guild, vc, "n2")
+
+    assert ok is True
+    assert 303 not in cog._migrating_guilds
+    assert bound_nodes == [backup_node_obj]
+    assert [t.title for t in cog.service.get_state(303).queue] == ["Preserved Track"]
+
+    # Normal unexpected disconnect (not migrating) still cleans up
+    await cog.on_voice_state_update(bot_member, MagicMock(channel=ch1), MagicMock(channel=None))
+    assert len(cog.service.get_state(303).queue) == 0
+
+    # Failed migration preserves queue and clears guard
+    await cog.service.enqueue(303, Track("Still Here", "s", "w", 100, 1, "lavalink"))
+    ch_fail = MagicMock(connect=AsyncMock(side_effect=RuntimeError("connect failed")))
+    vc_fail = MagicMock(node=MagicMock(identifier="n1"), channel=ch_fail, disconnect=AsyncMock())
+    assert await cog._migrate_guild_player(guild, vc_fail, "n2") is False
+    assert 303 not in cog._migrating_guilds
+    assert [t.title for t in cog.service.get_state(303).queue] == ["Still Here"]
+
+    await bot.close()

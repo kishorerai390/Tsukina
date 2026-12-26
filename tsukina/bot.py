@@ -6,7 +6,9 @@ from discord.ext import commands
 
 from tsukina.config import Config
 from tsukina.core.cooldowns import CooldownManager
+from tsukina.core.errors import handle_app_command_error
 from tsukina.core.errors import handle_app_command_error, handle_command_error
+from tsukina.services.prefix_service import PrefixService
 from tsukina.database import Database
 from tsukina.dashboard.app import Dashboard
 
@@ -32,14 +34,17 @@ class TsukinaBot(commands.Bot):
         intents.message_content = True
 
         super().__init__(
-            command_prefix=commands.when_mentioned_or(
-                config.default_prefix
-            ),
+            command_prefix=self._resolve_prefix,
             intents=intents,
             help_command=None,
             case_insensitive=True,
         )
         self.tree.on_error = handle_app_command_error
+        self.prefix_service = PrefixService(self.db, default_prefix=config.default_prefix)
+
+    async def _resolve_prefix(self, bot: commands.Bot, message: discord.Message) -> list[str]:
+        prefix = await self.prefix_service.get_prefix(message.guild.id if message.guild else None)
+        return commands.when_mentioned_or(prefix)(bot, message)
 
     async def setup_hook(self):
         logger.info("Starting Tsukina initialization...")
@@ -58,6 +63,10 @@ class TsukinaBot(commands.Bot):
             "tsukina.cogs.leveling",
             "tsukina.cogs.suggestions",
             "tsukina.cogs.utility",
+            "tsukina.cogs.social",
+            "tsukina.cogs.fun",
+            "tsukina.cogs.games",
+            "tsukina.cogs.music",
         ]
 
         for extension in extensions:
