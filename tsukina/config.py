@@ -72,8 +72,11 @@ class Config:
             default_prefix=prefix,
             dev_guild_id=optional_int("DEV_GUILD_ID"),
             database_path=database_path,
-            dashboard_host=os.getenv(
-                "DASHBOARD_HOST", "0.0.0.0"
+            dashboard_host=(
+                "0.0.0.0"
+                if os.getenv("PORT")
+                and os.getenv("DASHBOARD_HOST", "0.0.0.0").strip() in ("", "127.0.0.1", "localhost")
+                else os.getenv("DASHBOARD_HOST", "0.0.0.0")
             ),
             dashboard_port=port,
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),

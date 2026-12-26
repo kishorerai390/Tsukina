@@ -37,6 +37,7 @@ class Dashboard:
             return
 
         app = web.Application()
+        app.router.add_get("/", self.health)
         app.router.add_get("/health", self.health)
 
         runner = web.AppRunner(app)
