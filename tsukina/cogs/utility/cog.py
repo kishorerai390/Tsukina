@@ -11,7 +11,14 @@ from discord.ext import commands, tasks
 from tsukina.core.cooldowns import scoped_cooldown
 from tsukina.services.leveling_service import LevelingService
 from tsukina.services.reminder_service import ReminderService, parse_duration
-from tsukina.ui.embeds import CYBER_VOID_ACCENT, CYBER_VOID_PRIMARY, cyber_embed, error_embed, success_embed
+from tsukina.ui.embeds import (
+    CYBER_VOID_ACCENT,
+    CYBER_VOID_PRIMARY,
+    add_safe_field,
+    cyber_embed,
+    error_embed,
+    success_embed,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,16 +36,18 @@ def build_serverinfo_embed(guild: discord.Guild) -> discord.Embed:
         f"Server Info — {guild.name}",
         f"**ID:** `{guild.id}`\n**Owner:** {owner_text}\n**Created:** {created_text}",
         color=CYBER_VOID_PRIMARY,
+        footer="TSUKINA • UTILITY",
     )
-    embed.add_field(name="Members", value=str(guild.member_count or "Unknown"), inline=True)
-    embed.add_field(name="Channels", value=f"💬 {text_channels}  •  🔊 {voice_channels}", inline=True)
-    embed.add_field(name="Roles", value=str(role_count), inline=True)
-    embed.add_field(
-        name="Boosts",
-        value=f"Level {guild.premium_tier} ({guild.premium_subscription_count or 0} boosts)",
+    add_safe_field(embed, "Members", str(guild.member_count or "Unknown"), inline=True)
+    add_safe_field(embed, "Channels", f"💬 {text_channels}  •  🔊 {voice_channels}", inline=True)
+    add_safe_field(embed, "Roles", str(role_count), inline=True)
+    add_safe_field(
+        embed,
+        "Boosts",
+        f"Level {guild.premium_tier} ({guild.premium_subscription_count or 0} boosts)",
         inline=True,
     )
-    embed.add_field(name="Verification", value=str(guild.verification_level).title(), inline=True)
+    add_safe_field(embed, "Verification", str(guild.verification_level).title(), inline=True)
     if getattr(guild, "icon", None):
         embed.set_thumbnail(url=guild.icon.url)
     return embed
@@ -64,20 +73,23 @@ def build_userinfo_embed(
         f"User Info — {member.display_name}",
         f"**Username:** `{member.name}`\n**ID:** `{member.id}`\n**Type:** `{kind}`\n**Nickname:** `{nick}`",
         color=CYBER_VOID_ACCENT,
+        footer="TSUKINA • UTILITY",
     )
-    embed.add_field(
-        name="Account Created",
-        value=f"<t:{created_ts}:D> (<t:{created_ts}:R>)" if created_ts else "Unknown",
+    add_safe_field(
+        embed,
+        "Account Created",
+        f"<t:{created_ts}:D> (<t:{created_ts}:R>)" if created_ts else "Unknown",
         inline=True,
     )
-    embed.add_field(
-        name="Joined Server",
-        value=f"<t:{joined_ts}:D> (<t:{joined_ts}:R>)" if joined_ts else "Unknown",
+    add_safe_field(
+        embed,
+        "Joined Server",
+        f"<t:{joined_ts}:D> (<t:{joined_ts}:R>)" if joined_ts else "Unknown",
         inline=True,
     )
     if level is not None and xp is not None:
-        embed.add_field(name="Leveling", value=f"Level `{level}` (`{xp} XP`)", inline=True)
-    embed.add_field(name=f"Roles ({len(roles)})", value=roles_text[:1024], inline=False)
+        add_safe_field(embed, "Leveling", f"Level `{level}` (`{xp} XP`)", inline=True)
+    add_safe_field(embed, f"Roles ({len(roles)})", roles_text, inline=False)
     if getattr(member, "display_avatar", None):
         embed.set_thumbnail(url=member.display_avatar.url)
     return embed
@@ -111,8 +123,8 @@ class Utility(commands.Cog):
                     f"Reminder #{rem.id}",
                     rem.message,
                     color=CYBER_VOID_ACCENT,
+                    footer=f"TSUKINA • REMINDERS • Server {rem.guild_id}",
                 )
-                embed.set_footer(text=f"Set in server ID {rem.guild_id}")
                 await user.send(embed=embed)
                 await self.service.mark_delivered(rem.id)
             except (discord.Forbidden, discord.NotFound, discord.HTTPException) as exc:
