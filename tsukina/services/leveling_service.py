@@ -1,0 +1,379 @@
+"""Leveling & XP progression service."""
+
+from __future__ import annotations
+
+import random
+import time
+from collections import OrderedDict, deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+from tsukina.database import Database
+
+DEFAULT_ANNOUNCEMENT_TEMPLATE = "Congratulations {mention}! You reached **Level {level}**!"
+
+
+def xp_for_level(level: int) -> int:
+    """XP required to advance from `level` to `level + 1`."""
+    if level < 0:
+        raise ValueError("Level cannot be negative.")
+    return 5 * (level ** 2) + 50 * level + 100
+
+
+def total_xp_for_level(level: int) -> int:
+    """Cumulative XP required to reach `level`."""
+    if level <= 0:
+        return 0
+    return sum(xp_for_level(lvl) for lvl in range(level))
+
+
+def level_from_xp(xp: int) -> int:
+    """Calculate the level corresponding to a cumulative XP total."""
+    if xp <= 0:
+        return 0
+    level = 0
+    remaining = xp
+    while remaining >= xp_for_level(level):
+        remaining -= xp_for_level(level)
+        level += 1
+    return level
+
+
+@dataclass(frozen=True)
+class LevelingConfig:
+    guild_id: int
+    enabled: bool = False
+    min_xp: int = 15
+    max_xp: int = 25
+    cooldown_seconds: int = 60
+    announcement_channel_id: int | None = None
+    announcement_template: str = DEFAULT_ANNOUNCEMENT_TEMPLATE
+    ignored_channels: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class MemberRank:
+    guild_id: int
+    user_id: int
+    xp: int
+    level: int
+    rank: int
+
+
+@dataclass(frozen=True)
+class AwardResult:
+    awarded: bool
+    xp_gained: int = 0
+    total_xp: int = 0
+    old_level: int = 0
+    new_level: int = 0
+    leveled_up: bool = False
+
+
+def _parse_ids(raw: str) -> tuple[int, ...]:
+    if not raw.strip():
+        return ()
+    return tuple(int(p) for p in raw.split(",") if p.strip().isdigit())
+
+
+def _parse_timestamp(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        dt = datetime.strptime(text, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+class LevelingService:
+    """Guild-scoped SQLite leveling and XP service."""
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        max_cache_entries: int = 4096,
+        now_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self.db = db
+        self._max_cache_entries = max(1, max_cache_entries)
+        self._now_fn = now_fn
+        self._recent_messages: OrderedDict[tuple[int, int], deque[str]] = OrderedDict()
+
+    async def get_config(self, guild_id: int) -> LevelingConfig:
+        row = await self.db.fetchone(
+            "SELECT * FROM leveling_configs WHERE guild_id = ?",
+            (guild_id,),
+        )
+        if row is None:
+            return LevelingConfig(guild_id=guild_id)
+        return LevelingConfig(
+            guild_id=int(row["guild_id"]),
+            enabled=bool(row["enabled"]),
+            min_xp=int(row["min_xp"]),
+            max_xp=int(row["max_xp"]),
+            cooldown_seconds=int(row["cooldown_seconds"]),
+            announcement_channel_id=row["announcement_channel_id"],
+            announcement_template=str(row["announcement_template"]),
+            ignored_channels=_parse_ids(str(row["ignored_channels"])),
+        )
+
+    async def update_config(self, guild_id: int, **fields: Any) -> LevelingConfig:
+        if not fields:
+            return await self.get_config(guild_id)
+        cfg = await self.get_config(guild_id)
+        min_xp = int(fields.get("min_xp", cfg.min_xp))
+        max_xp = int(fields.get("max_xp", cfg.max_xp))
+        if min_xp < 1 or max_xp < min_xp or max_xp > 1000:
+            raise ValueError("XP range must satisfy 1 <= min_xp <= max_xp <= 1000.")
+        if "cooldown_seconds" in fields:
+            cd = int(fields["cooldown_seconds"])
+            if cd < 0 or cd > 3600:
+                raise ValueError("cooldown_seconds must be between 0 and 3600.")
+
+        cols = list(fields.keys())
+        vals = [int(v) if isinstance(v, bool) else v for v in fields.values()]
+        col_list = ", ".join(cols)
+        placeholders = ", ".join("?" for _ in cols)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in cols)
+        await self.db.execute(
+            f"""
+            INSERT INTO leveling_configs (guild_id, {col_list})
+            VALUES (?, {placeholders})
+            ON CONFLICT(guild_id) DO UPDATE SET
+                {updates},
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (guild_id, *vals),
+        )
+        return await self.get_config(guild_id)
+
+    async def award_xp(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        content: str = "",
+    ) -> AwardResult:
+        """Atomically award XP if enabled, not duplicate-content spam, and not on cooldown."""
+        cfg = await self.get_config(guild_id)
+        if not cfg.enabled or self.db.connection is None:
+            return AwardResult(awarded=False)
+
+        norm = " ".join(content.strip().lower().split())
+        key = (guild_id, user_id)
+
+        async with self.db._lock:
+            if norm:
+                hist = self._recent_messages.get(key)
+                if hist is not None:
+                    self._recent_messages.move_to_end(key)
+                    if norm in hist:
+                        return AwardResult(awarded=False)
+
+            row = await (
+                await self.db.connection.execute(
+                    """
+                    SELECT xp, level, last_xp_at
+                    FROM member_xp
+                    WHERE guild_id = ? AND user_id = ?
+                    """,
+                    (guild_id, user_id),
+                )
+            ).fetchone()
+
+            now = float(self._now_fn())
+            last_ts = _parse_timestamp(row["last_xp_at"]) if row is not None else None
+            if row is not None and last_ts is not None and (now - last_ts) < cfg.cooldown_seconds:
+                return AwardResult(
+                    awarded=False,
+                    total_xp=int(row["xp"]),
+                    old_level=int(row["level"]),
+                    new_level=int(row["level"]),
+                )
+
+            gain = random.randint(cfg.min_xp, cfg.max_xp)
+            old_xp = int(row["xp"]) if row is not None else 0
+            old_level = int(row["level"]) if row is not None else 0
+            new_xp = old_xp + gain
+            new_level = level_from_xp(new_xp)
+
+            await self.db.connection.execute(
+                """
+                INSERT INTO member_xp (guild_id, user_id, xp, level, last_xp_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    xp = excluded.xp,
+                    level = excluded.level,
+                    last_xp_at = excluded.last_xp_at
+                """,
+                (guild_id, user_id, new_xp, new_level, f"{now:.6f}"),
+            )
+            await self.db.connection.commit()
+
+            if norm:
+                hist = self._recent_messages.get(key)
+                if hist is None:
+                    if len(self._recent_messages) >= self._max_cache_entries:
+                        self._recent_messages.popitem(last=False)
+                    hist = deque(maxlen=5)
+                    self._recent_messages[key] = hist
+                else:
+                    self._recent_messages.move_to_end(key)
+                hist.append(norm)
+
+        return AwardResult(
+            awarded=True,
+            xp_gained=gain,
+            total_xp=new_xp,
+            old_level=old_level,
+            new_level=new_level,
+            leveled_up=new_level > old_level,
+        )
+
+    async def get_rank(self, guild_id: int, user_id: int) -> MemberRank:
+        row = await self.db.fetchone(
+            "SELECT xp, level FROM member_xp WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        if row is None:
+            return MemberRank(guild_id=guild_id, user_id=user_id, xp=0, level=0, rank=0)
+        xp = int(row["xp"])
+        level = int(row["level"])
+        pos_row = await self.db.fetchone(
+            "SELECT COUNT(*) + 1 AS pos FROM member_xp WHERE guild_id = ? AND xp > ?",
+            (guild_id, xp),
+        )
+        pos = int(pos_row["pos"]) if pos_row else 1
+        return MemberRank(guild_id=guild_id, user_id=user_id, xp=xp, level=level, rank=pos)
+
+    async def get_leaderboard(self, guild_id: int, *, limit: int = 10) -> list[MemberRank]:
+        rows = await self.db.fetchall(
+            """
+            SELECT user_id, xp, level FROM member_xp
+            WHERE guild_id = ?
+            ORDER BY xp DESC, user_id ASC
+            LIMIT ?
+            """,
+            (guild_id, limit),
+        )
+        return [
+            MemberRank(
+                guild_id=guild_id,
+                user_id=int(r["user_id"]),
+                xp=int(r["xp"]),
+                level=int(r["level"]),
+                rank=idx,
+            )
+            for idx, r in enumerate(rows, start=1)
+        ]
+
+    async def add_xp(self, guild_id: int, user_id: int, amount: int) -> MemberRank:
+        if amount < 0:
+            raise ValueError("Amount must be non-negative.")
+        if self.db.connection is None:
+            raise RuntimeError("Database is not connected.")
+        async with self.db._lock:
+            row = await (
+                await self.db.connection.execute(
+                    "SELECT xp FROM member_xp WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                )
+            ).fetchone()
+            new_xp = (int(row["xp"]) if row else 0) + amount
+            new_level = level_from_xp(new_xp)
+            await self.db.connection.execute(
+                """
+                INSERT INTO member_xp (guild_id, user_id, xp, level)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    xp = excluded.xp,
+                    level = excluded.level
+                """,
+                (guild_id, user_id, new_xp, new_level),
+            )
+            await self.db.connection.commit()
+        return await self.get_rank(guild_id, user_id)
+
+    async def remove_xp(self, guild_id: int, user_id: int, amount: int) -> MemberRank:
+        if amount < 0:
+            raise ValueError("Amount must be non-negative.")
+        if self.db.connection is None:
+            raise RuntimeError("Database is not connected.")
+        async with self.db._lock:
+            row = await (
+                await self.db.connection.execute(
+                    "SELECT xp FROM member_xp WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                )
+            ).fetchone()
+            new_xp = max(0, (int(row["xp"]) if row else 0) - amount)
+            new_level = level_from_xp(new_xp)
+            await self.db.connection.execute(
+                """
+                INSERT INTO member_xp (guild_id, user_id, xp, level)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    xp = excluded.xp,
+                    level = excluded.level
+                """,
+                (guild_id, user_id, new_xp, new_level),
+            )
+            await self.db.connection.commit()
+        return await self.get_rank(guild_id, user_id)
+
+    async def reset_xp(self, guild_id: int, user_id: int | None = None) -> None:
+        if user_id is not None:
+            await self.db.execute(
+                "DELETE FROM member_xp WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+        else:
+            await self.db.execute(
+                "DELETE FROM member_xp WHERE guild_id = ?",
+                (guild_id,),
+            )
+
+    async def set_reward(self, guild_id: int, level: int, role_id: int) -> None:
+        if level < 1:
+            raise ValueError("Reward level must be at least 1.")
+        await self.db.execute(
+            """
+            INSERT INTO level_rewards (guild_id, level, role_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(guild_id, level) DO UPDATE SET role_id = excluded.role_id
+            """,
+            (guild_id, level, role_id),
+        )
+
+    async def remove_reward(self, guild_id: int, level: int) -> bool:
+        if self.db.connection is None:
+            raise RuntimeError("Database is not connected.")
+        async with self.db._lock:
+            cur = await self.db.connection.execute(
+                "DELETE FROM level_rewards WHERE guild_id = ? AND level = ?",
+                (guild_id, level),
+            )
+            deleted = cur.rowcount > 0
+            await cur.close()
+            await self.db.connection.commit()
+        return deleted
+
+    async def list_rewards(self, guild_id: int) -> list[tuple[int, int]]:
+        rows = await self.db.fetchall(
+            "SELECT level, role_id FROM level_rewards WHERE guild_id = ? ORDER BY level ASC",
+            (guild_id,),
+        )
+        return [(int(r["level"]), int(r["role_id"])) for r in rows]

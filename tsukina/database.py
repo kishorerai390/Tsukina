@@ -248,6 +248,37 @@ CREATE TABLE IF NOT EXISTS ticket_sla_notifications (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(guild_id, ticket_number, kind)
 );
+
+CREATE TABLE IF NOT EXISTS leveling_configs (
+    guild_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    min_xp INTEGER NOT NULL DEFAULT 15,
+    max_xp INTEGER NOT NULL DEFAULT 25,
+    cooldown_seconds INTEGER NOT NULL DEFAULT 60,
+    announcement_channel_id INTEGER,
+    announcement_template TEXT NOT NULL DEFAULT 'Congratulations {mention}! You reached **Level {level}**!',
+    ignored_channels TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS member_xp (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    xp INTEGER NOT NULL DEFAULT 0,
+    level INTEGER NOT NULL DEFAULT 0,
+    last_xp_at TIMESTAMP,
+    PRIMARY KEY (guild_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_member_xp_leaderboard
+ON member_xp(guild_id, xp DESC);
+
+CREATE TABLE IF NOT EXISTS level_rewards (
+    guild_id INTEGER NOT NULL,
+    level INTEGER NOT NULL,
+    role_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, level)
+);
 """
 
 class Database:
