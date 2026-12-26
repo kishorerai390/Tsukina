@@ -5,6 +5,8 @@ import discord
 from discord.ext import commands
 
 from tsukina.config import Config
+from tsukina.core.cooldowns import CooldownManager
+from tsukina.core.errors import handle_app_command_error, handle_command_error
 from tsukina.database import Database
 from tsukina.dashboard.app import Dashboard
 
@@ -15,6 +17,7 @@ class TsukinaBot(commands.Bot):
         self.config = config
 
         self.db = Database(config.database_path)
+        self.cooldowns = CooldownManager()
 
         self.dashboard = Dashboard(
             bot=self,
@@ -36,6 +39,7 @@ class TsukinaBot(commands.Bot):
             help_command=None,
             case_insensitive=True,
         )
+        self.tree.on_error = handle_app_command_error
 
     async def setup_hook(self):
         logger.info("Starting Tsukina initialization...")
@@ -47,6 +51,10 @@ class TsukinaBot(commands.Bot):
         # 2. Load extensions
         extensions = [
             "tsukina.cogs.general",
+            "tsukina.cogs.moderation",
+            "tsukina.cogs.automod",
+            "tsukina.cogs.welcome",
+            "tsukina.cogs.tickets",
         ]
 
         for extension in extensions:
@@ -97,6 +105,13 @@ class TsukinaBot(commands.Bot):
             "Connected to %s Discord servers.",
             len(self.guilds),
         )
+
+    async def on_command_error(
+        self,
+        ctx: commands.Context,
+        error: commands.CommandError,
+    ) -> None:
+        await handle_command_error(ctx, error)
 
     async def close(self):
         logger.info("Shutting down Tsukina...")
