@@ -1,4 +1,3 @@
-
 import logging
 
 import discord
@@ -6,13 +5,13 @@ from discord.ext import commands
 
 from tsukina.config import Config
 from tsukina.core.cooldowns import CooldownManager
-from tsukina.core.errors import handle_app_command_error
 from tsukina.core.errors import handle_app_command_error, handle_command_error
 from tsukina.services.prefix_service import PrefixService
 from tsukina.database import Database
 from tsukina.dashboard.app import Dashboard
 
 logger = logging.getLogger(__name__)
+
 
 class TsukinaBot(commands.Bot):
     def __init__(self, config: Config):
@@ -28,7 +27,6 @@ class TsukinaBot(commands.Bot):
         )
 
         intents = discord.Intents.default()
-
         intents.guilds = True
         intents.members = True
         intents.message_content = True
@@ -71,52 +69,62 @@ class TsukinaBot(commands.Bot):
 
         for extension in extensions:
             await self.load_extension(extension)
-
             logger.info("Loaded extension: %s", extension)
 
         # 3. Start dashboard
         await self.dashboard.start()
 
-        # 4. Sync only to development guild
-        if self.config.dev_guild_id:
-            guild = discord.Object(
-                id=self.config.dev_guild_id
+        # 4. Publish application commands globally so they are available in
+        # every server where Tsukina is installed. This must not depend on
+        # DEV_GUILD_ID being configured.
+        try:
+            synced = await self.tree.sync()
+            logger.info("Global slash-command sync completed: %s commands", len(synced))
+        except discord.Forbidden:
+            logger.exception(
+                "Global slash-command sync failed (403 Forbidden / Missing Access). "
+                "Ensure the bot is installed with the applications.commands scope. "
+                "Continuing startup; global commands will remain unavailable until sync succeeds."
+            )
+        except discord.HTTPException:
+            logger.exception(
+                "Global slash-command sync failed due to a Discord API error. "
+                "Continuing startup; global commands will remain unavailable until sync succeeds."
             )
 
+        # 5. Keep an optional development-guild sync for fast iteration.
+        # Production availability comes from the global sync above.
+        if self.config.dev_guild_id:
+            guild = discord.Object(id=self.config.dev_guild_id)
             self.tree.copy_global_to(guild=guild)
 
             try:
-                synced = await self.tree.sync(guild=guild)
-
+                guild_synced = await self.tree.sync(guild=guild)
                 logger.info(
-                    "Development guild sync completed: %s commands",
-                    len(synced),
-                )
-            except discord.Forbidden:
-                logger.error(
-                    "Development guild slash-command sync failed (403 Forbidden / Missing Access) "
-                    "for DEV_GUILD_ID=%s. Ensure the bot is in that guild and was invited with "
-                    "the 'applications.commands' scope. Continuing startup without guild sync.",
+                    "Development guild sync completed: %s commands (guild_id=%s)",
+                    len(guild_synced),
                     self.config.dev_guild_id,
                 )
-        else:
-            logger.warning(
-                "DEV_GUILD_ID not configured. "
-                "Slash command synchronization skipped."
-            )
+            except discord.Forbidden:
+                logger.exception(
+                    "Development guild slash-command sync failed (403 Forbidden / Missing Access) "
+                    "for DEV_GUILD_ID=%s. Global command sync has already been attempted; "
+                    "continuing startup.",
+                    self.config.dev_guild_id,
+                )
+            except discord.HTTPException:
+                logger.exception(
+                    "Development guild slash-command sync failed due to a Discord API error "
+                    "for DEV_GUILD_ID=%s. Global command sync has already been attempted; "
+                    "continuing startup.",
+                    self.config.dev_guild_id,
+                )
 
         logger.info("Tsukina initialization completed.")
 
     async def on_ready(self):
-        logger.info(
-            "Tsukina connected as %s",
-            self.user,
-        )
-
-        logger.info(
-            "Connected to %s Discord servers.",
-            len(self.guilds),
-        )
+        logger.info("Tsukina connected as %s", self.user)
+        logger.info("Connected to %s Discord servers.", len(self.guilds))
 
     async def on_command_error(
         self,
