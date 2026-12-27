@@ -1,8 +1,10 @@
 import logging
+from pathlib import Path
 
 from aiohttp import web
 
 logger = logging.getLogger(__name__)
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 class Dashboard:
@@ -12,6 +14,10 @@ class Dashboard:
         self.port = port
         self.runner = None
         self.site = None
+
+    async def home(self, request):
+        """Serve the public Tsukina website at the service root."""
+        return web.FileResponse(STATIC_DIR / "index.html")
 
     async def health(self, request):
         ready = self.bot.is_ready()
@@ -37,7 +43,7 @@ class Dashboard:
             return
 
         app = web.Application()
-        app.router.add_get("/", self.health)
+        app.router.add_get("/", self.home)
         app.router.add_get("/health", self.health)
 
         runner = web.AppRunner(app)
