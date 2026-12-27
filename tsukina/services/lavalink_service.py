@@ -166,6 +166,7 @@ class LavalinkNodeManager:
         try:
             import wavelink  # type: ignore[import-not-found]
         except ImportError:
+            logger.error("wavelink package is not installed; Lavalink disabled.")
             for state in self._nodes.values():
                 state.connected = False
                 state.last_error = "wavelink package is not installed."
