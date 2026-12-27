@@ -82,7 +82,7 @@ async def test_music_cog_registration_permissions_and_provider_failures(
 
     view.message = MagicMock(edit=AsyncMock())
     await view.on_timeout()
-    assert all(isinstance(c, discord.ui.Button) and c.disabled for c in view.children)
+    assert all(isinstance(c, (discord.ui.Button, discord.ui.Select)) and c.disabled for c in view.children)
 
     # Provider failure handled gracefully
     with patch("asyncio.to_thread", side_effect=RuntimeError("HTTP 400")):
@@ -225,17 +225,27 @@ async def test_minimal_animated_player_ui_and_gif_fallback(monkeypatch: pytest.M
         source="Youtube",
     )
     embed = Music._nowplaying_embed(track, queue_len=2, loop_mode="queue", elapsed_sec=50, volume=100)
+    assert embed.color.value == 0x10B981
+    assert "NOW PLAYING" in (embed.author.name or "")
     assert embed.image.url == "https://example.com/banner.gif"
     assert embed.thumbnail.url is None
     assert "0:50 / 3:20" in (embed.description or "")
+    assert "🎵 2 upcoming · Loop Queue · Autoplay Off · Volume 100%" in (embed.description or "")
 
     intents = discord.Intents.default()
     bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
     cog = Music(bot)
     view = MusicPlayerView(cog, guild_id=1)
     labels = [c.label for c in view.children if isinstance(c, discord.ui.Button)]
-    for expected in ("Previous", "Pause/Resume", "Skip", "Stop", "Queue", "Volume", "Loop", "Shuffle"):
+    for expected in (
+        "Previous", "Pause/Resume", "Skip", "Stop",
+        "Queue", "Shuffle", "Loop", "Auto", "Repeat",
+        "Rewind", "Forward", "Vol -", "Vol +",
+    ):
         assert expected in labels
+    selects = [c for c in view.children if isinstance(c, discord.ui.Select)]
+    assert len(selects) == 1
+    assert selects[0].placeholder == "Audio Filters"
     await bot.close()
 
 
@@ -585,3 +595,269 @@ async def test_migration_preserves_queue_on_voice_disconnect_and_binds_backup_no
     assert [t.title for t in cog.service.get_state(303).queue] == ["Still Here"]
 
     await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_music_non_blocking_lavalink_startup_and_unload(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from unittest.mock import MagicMock
+    import discord
+    from discord.ext import commands
+    from tsukina.cogs.music.cog import Music
+    from tsukina.services.lavalink_service import LavalinkNodeConfig
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+    cog = Music(bot)
+
+    monkeypatch.setattr(
+        "tsukina.cogs.music.cog.load_lavalink_nodes_from_env",
+        lambda: [LavalinkNodeConfig(identifier="n1", host="127.0.0.1", port=2333, password="pw", secure=False)],
+    )
+
+    started = asyncio.Event()
+    cancelled = False
+
+    async def slow_connect_all(_client: object) -> int:
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.sleep(30)
+            return 1
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    cog.node_manager.connect_all = slow_connect_all  # type: ignore[method-assign]
+
+    # cog_load returns immediately without waiting for slow_connect_all
+    await asyncio.wait_for(cog.cog_load(), timeout=1.0)
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    first_task = cog._lavalink_connect_task  # type: ignore[attr-defined]
+    assert first_task is not None and not first_task.done()
+
+    # Repeated cog_load does not create a duplicate task
+    await cog.cog_load()
+    assert cog._lavalink_connect_task is first_task  # type: ignore[attr-defined]
+
+    # cog_unload cancels and awaits the background task
+    await cog.cog_unload()
+    assert cancelled is True
+    assert first_task.done()
+
+
+@pytest.mark.asyncio
+async def test_music_background_lavalink_error_does_not_crash_cog_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import discord
+    from discord.ext import commands
+    from tsukina.cogs.music.cog import Music
+    from tsukina.services.lavalink_service import LavalinkNodeConfig
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+    cog = Music(bot)
+
+    monkeypatch.setattr(
+        "tsukina.cogs.music.cog.load_lavalink_nodes_from_env",
+        lambda: [LavalinkNodeConfig(identifier="n1", host="127.0.0.1", port=2333, password="pw", secure=False)],
+    )
+
+    async def failing_connect_all(_client: object) -> int:
+        raise RuntimeError("Lavalink unreachable")
+
+    cog.node_manager.connect_all = failing_connect_all  # type: ignore[method-assign]
+    await cog.cog_load()
+    await asyncio.sleep(0)  # let background task finish
+    assert cog._lavalink_connect_task.done()  # type: ignore[attr-defined]
+    assert cog.node_manager.get_best_node() is None
+
+
+@pytest.mark.asyncio
+async def test_music_wavelink_player_playing_paused_skip_pause_resume() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import discord
+    from discord.ext import commands
+    from tsukina.cogs.music.cog import Music
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+    cog = Music(bot)
+
+    # Simulate wavelink.Player: has .playing / .paused properties, NO is_playing()/is_paused()
+    vc = MagicMock(spec=["playing", "paused", "stop", "pause", "resume"])
+    vc.playing = True
+    vc.paused = False
+
+    ctx = MagicMock(spec=commands.Context, guild=MagicMock(id=1, voice_client=vc), send=AsyncMock())
+    await cog._cmd_skip(ctx)
+    vc.stop.assert_called_once()
+
+    await cog._cmd_pause(ctx)
+    vc.pause.assert_called_once()
+
+    vc.playing = False
+    vc.paused = True
+    await cog._cmd_resume(ctx)
+    vc.resume.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_music_player_ui_upsert_and_missing_channel_and_volume() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import discord
+    from discord.ext import commands
+    from tsukina.cogs.music.cog import Music, MusicPlayerView
+    from tsukina.services.music_service import Track
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+    cog = Music(bot)
+
+    track = Track(title="Song A", webpage_url="https://example.com", stream_url="https://example.com", duration=120, requester_id=1)
+    embed = cog._nowplaying_embed(track, queue_len=2, loop_mode="off", volume=0.8)
+    view = MusicPlayerView(cog, guild_id=1)
+    assert len(view.children) > 0
+
+    msg = MagicMock(spec=discord.Message, edit=AsyncMock())
+    ch = MagicMock(spec=discord.TextChannel, send=AsyncMock(return_value=msg))
+
+    # First call sends new message
+    await cog._upsert_player_message(1, ch, embed, view)
+    ch.send.assert_awaited_once()
+    assert cog._player_messages[1] is msg
+
+    # Second call edits existing message
+    await cog._upsert_player_message(1, ch, embed, view)
+    msg.edit.assert_awaited_once()
+
+    # Volume on wavelink.Player (no .source, has set_volume)
+    wl_vc = MagicMock(spec=["set_volume"])
+    wl_vc.set_volume = AsyncMock()
+    ctx = MagicMock(spec=commands.Context, guild=MagicMock(id=1, voice_client=wl_vc), send=AsyncMock())
+    await cog._cmd_volume(ctx, 25)
+    wl_vc.set_volume.assert_awaited_once_with(25)
+
+
+@pytest.mark.asyncio
+async def test_lavalink_play_constructs_track_and_upserts_player_ui(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    import sys
+    from unittest.mock import AsyncMock, MagicMock
+    import discord
+    from discord.ext import commands
+    from tsukina.cogs.music.cog import Music, MusicPlayerView
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+    cog = Music(bot)
+
+    class FakePlayer:
+        def __init__(self) -> None:
+            self.playing = False
+            self.queue = []
+            self.play = AsyncMock()
+
+    fake_track = MagicMock(title="Radhimaa", uri="https://youtu.be/abc", length=180000, artwork="https://img/a.png", author="Artist")
+    fake_player = FakePlayer()
+    fake_wl = types.SimpleNamespace(
+        Player=FakePlayer,
+        Playable=types.SimpleNamespace(search=AsyncMock(return_value=[fake_track])),
+    )
+    monkeypatch.setitem(sys.modules, "wavelink", fake_wl)
+
+    vc_ch = MagicMock()
+    author = MagicMock(spec=discord.Member, id=42, voice=MagicMock(channel=vc_ch))
+    guild = MagicMock(spec=discord.Guild, id=1, voice_client=fake_player)
+    ctx = MagicMock(spec=commands.Context, guild=guild, author=author, channel=MagicMock(), send=AsyncMock())
+
+    cog._upsert_player_message = AsyncMock()  # type: ignore[method-assign]
+    await cog._lavalink_play(ctx, "raadhima")
+
+    fake_player.play.assert_awaited_once_with(fake_track)
+    cog._upsert_player_message.assert_awaited_once()
+    call_args = cog._upsert_player_message.call_args.args
+    assert call_args[0] == 1
+    assert isinstance(call_args[2], discord.Embed)
+    assert isinstance(call_args[3], MusicPlayerView)
+
+
+@pytest.mark.asyncio
+async def test_music_volume_buttons_integer_conversion_and_boundaries() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import discord
+    from discord.ext import commands
+    from tsukina.cogs.music.cog import Music, MusicPlayerView
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+    cog = Music(bot)
+    view = MusicPlayerView(cog, guild_id=1)
+
+    wl_vc = MagicMock(spec=["set_volume"])
+    wl_vc.set_volume = AsyncMock()
+    guild = MagicMock(id=1, voice_client=wl_vc)
+    inter = MagicMock(spec=discord.Interaction, guild=guild)
+    inter.response = MagicMock(send_message=AsyncMock())
+
+    # 50% (0.5) -> Vol + -> 60 (int)
+    await cog.service.set_volume(1, 50)
+    await view.vol_up_btn.callback(inter)
+    wl_vc.set_volume.assert_awaited_with(60)
+    assert isinstance(wl_vc.set_volume.await_args.args[0], int)
+
+    # 50% (0.5) -> Vol - -> 40 (int)
+    await cog.service.set_volume(1, 50)
+    await view.vol_down_btn.callback(inter)
+    wl_vc.set_volume.assert_awaited_with(40)
+    assert isinstance(wl_vc.set_volume.await_args.args[0], int)
+
+    # Minimum boundary (10%)
+    await cog.service.set_volume(1, 10)
+    await view.vol_down_btn.callback(inter)
+    wl_vc.set_volume.assert_awaited_with(10)
+
+    # Maximum boundary (150%)
+    await cog.service.set_volume(1, 150)
+    await view.vol_up_btn.callback(inter)
+    wl_vc.set_volume.assert_awaited_with(150)
+
+    # Missing/disconnected player does not crash
+    guild.voice_client = None
+    await view.vol_up_btn.callback(inter)
+
+
+@pytest.mark.asyncio
+async def test_ensure_voice_replaces_wavelink_player_with_voice_client() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+    import discord
+    from discord.ext import commands
+    from tsukina.cogs.music.cog import Music
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+    cog = Music(bot)
+
+    std_vc = MagicMock(spec=discord.VoiceClient, channel=MagicMock(id=10))
+    target_ch = MagicMock(id=10, connect=AsyncMock(return_value=std_vc))
+    target_ch.permissions_for.return_value = discord.Permissions(connect=True, speak=True)
+
+    # 1. Existing standard VoiceClient is reused
+    guild = MagicMock(spec=discord.Guild, id=1, me=MagicMock(), voice_client=std_vc)
+    author = MagicMock(spec=discord.Member, id=5, voice=MagicMock(channel=target_ch))
+    ctx = MagicMock(spec=commands.Context, guild=guild, author=author, send=AsyncMock())
+    assert await cog._ensure_voice(ctx) is std_vc
+    target_ch.connect.assert_not_awaited()
+
+    # 2. Existing non-VoiceClient (e.g. wavelink.Player) is disconnected before reconnecting
+    wl_player = MagicMock(spec=["channel", "disconnect"], channel=MagicMock(id=10), disconnect=AsyncMock())
+    guild.voice_client = wl_player
+    result = await cog._ensure_voice(ctx)
+    wl_player.disconnect.assert_awaited_once_with(force=True)
+    target_ch.connect.assert_awaited_once()
+    assert result is std_vc
+
+    # 3. Disconnect failure handled safely
+    wl_fail = MagicMock(spec=["channel", "disconnect"], channel=MagicMock(id=10), disconnect=AsyncMock(side_effect=RuntimeError("boom")))
+    guild.voice_client = wl_fail
+    target_ch.connect.reset_mock()
+    assert await cog._ensure_voice(ctx) is None
+    target_ch.connect.assert_not_awaited()
+
+    # 4. Reconnect failure handled safely
+    guild.voice_client = None
+    target_ch.connect = AsyncMock(side_effect=RuntimeError("connect fail"))
+    assert await cog._ensure_voice(ctx) is None
