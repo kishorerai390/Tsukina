@@ -96,7 +96,7 @@ class MusicPlayerView(discord.ui.View):
 
     def disable_all(self) -> None:
         for child in self.children:
-            if isinstance(child, discord.ui.Button):
+            if isinstance(child, (discord.ui.Button, discord.ui.Select)):
                 child.disabled = True
 
     async def on_timeout(self) -> None:
@@ -116,7 +116,7 @@ class MusicPlayerView(discord.ui.View):
             await interaction.response.send_message("No previous track in history.", ephemeral=True)
             return
         vc = interaction.guild.voice_client
-        if vc and (vc.is_playing() or vc.is_paused()):
+        if vc and (self.cog._vc_playing(vc) or self.cog._vc_paused(vc)):
             vc.stop()
         await interaction.response.send_message(f"Playing previous: **{prev_track.title}**", ephemeral=True)
 
@@ -126,10 +126,10 @@ class MusicPlayerView(discord.ui.View):
         if vc is None:
             await interaction.response.send_message("Not connected to voice.", ephemeral=True)
             return
-        if vc.is_paused():
+        if self.cog._vc_paused(vc):
             vc.resume()
             await interaction.response.send_message("Playback resumed.", ephemeral=True)
-        elif vc.is_playing():
+        elif self.cog._vc_playing(vc):
             vc.pause()
             await interaction.response.send_message("Playback paused.", ephemeral=True)
         else:
@@ -138,7 +138,7 @@ class MusicPlayerView(discord.ui.View):
     @discord.ui.button(label="Skip", style=discord.ButtonStyle.secondary, emoji="⏭️", row=0)
     async def skip_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         vc = interaction.guild.voice_client if interaction.guild else None
-        if vc and (vc.is_playing() or vc.is_paused()):
+        if vc and (self.cog._vc_playing(vc) or self.cog._vc_paused(vc)):
             vc.stop()
             await interaction.response.send_message("Skipped current track.", ephemeral=True)
         else:
@@ -165,18 +165,11 @@ class MusicPlayerView(discord.ui.View):
         lines = [f"`{i}.` {t.title} (`{_fmt_duration(t.duration)}`)" for i, t in enumerate(list(state.queue)[:8], 1)]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
-    @discord.ui.button(label="Volume", style=discord.ButtonStyle.secondary, emoji="🔊", row=1)
-    async def volume_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if interaction.guild is None:
-            return
-        state = self.cog.service.get_state(interaction.guild.id)
-        cycle = [25, 50, 100, 150]
-        next_vol = next((v for v in cycle if v > state.volume), cycle[0])
-        await self.cog.service.set_volume(interaction.guild.id, next_vol)
-        vc = interaction.guild.voice_client
-        if vc and getattr(vc, "source", None) and isinstance(vc.source, discord.PCMVolumeTransformer):
-            vc.source.volume = next_vol / 100.0
-        await interaction.response.send_message(f"Volume set to `{next_vol}%`.", ephemeral=True)
+    @discord.ui.button(label="Shuffle", style=discord.ButtonStyle.secondary, emoji="🔀", row=1)
+    async def shuffle_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild:
+            cnt = await self.cog.service.shuffle_queue(interaction.guild.id)
+            await interaction.response.send_message(f"Shuffled `{cnt}` queued tracks.", ephemeral=True)
 
     @discord.ui.button(label="Loop", style=discord.ButtonStyle.secondary, emoji="🔁", row=1)
     async def loop_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -188,11 +181,101 @@ class MusicPlayerView(discord.ui.View):
         await self.cog.service.set_loop(interaction.guild.id, next_mode)
         await interaction.response.send_message(f"Loop mode set to `{next_mode}`.", ephemeral=True)
 
-    @discord.ui.button(label="Shuffle", style=discord.ButtonStyle.secondary, emoji="🔀", row=1)
-    async def shuffle_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if interaction.guild:
-            cnt = await self.cog.service.shuffle_queue(interaction.guild.id)
-            await interaction.response.send_message(f"Shuffled `{cnt}` queued tracks.", ephemeral=True)
+    @discord.ui.button(label="Auto", style=discord.ButtonStyle.secondary, emoji="♾️", row=1)
+    async def auto_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild is None:
+            return
+        state = self.cog.service.get_state(interaction.guild.id)
+        new_auto = not getattr(state, "autoplay", False)
+        setattr(state, "autoplay", new_auto)
+        await interaction.response.send_message(f"Autoplay `{'On' if new_auto else 'Off'}`.", ephemeral=True)
+
+    @discord.ui.button(label="Repeat", style=discord.ButtonStyle.secondary, emoji="🔂", row=1)
+    async def repeat_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild is None:
+            return
+        state = self.cog.service.get_state(interaction.guild.id)
+        next_mode = "off" if state.loop_mode == "track" else "track"
+        await self.cog.service.set_loop(interaction.guild.id, next_mode)
+        await interaction.response.send_message(f"Repeat track `{'On' if next_mode == 'track' else 'Off'}`.", ephemeral=True)
+
+    @discord.ui.button(label="Rewind", style=discord.ButtonStyle.secondary, emoji="⏪", row=2)
+    async def rewind_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if vc is None or not hasattr(vc, "seek"):
+            await interaction.response.send_message("Seek is only supported on Lavalink.", ephemeral=True)
+            return
+        pos = max(0, int(getattr(vc, "position", 0) or 0) - 10_000)
+        await vc.seek(pos)
+        await interaction.response.send_message("Rewound `10s`.", ephemeral=True)
+
+    @discord.ui.button(label="Forward", style=discord.ButtonStyle.secondary, emoji="⏩", row=2)
+    async def forward_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if vc is None or not hasattr(vc, "seek"):
+            await interaction.response.send_message("Seek is only supported on Lavalink.", ephemeral=True)
+            return
+        pos = int(getattr(vc, "position", 0) or 0) + 10_000
+        await vc.seek(pos)
+        await interaction.response.send_message("Forwarded `10s`.", ephemeral=True)
+
+    @discord.ui.button(label="Vol -", style=discord.ButtonStyle.secondary, emoji="🔉", row=2)
+    async def vol_down_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild is None:
+            return
+        state = self.cog.service.get_state(interaction.guild.id)
+        cur_pct = int(round(state.volume * 100)) if state.volume <= 2.0 else int(state.volume)
+        new_vol = max(10, cur_pct - 10)
+        await self.cog.service.set_volume(interaction.guild.id, new_vol)
+        vc = interaction.guild.voice_client
+        if vc and hasattr(vc, "set_volume"):
+            await vc.set_volume(int(new_vol))
+        elif vc and getattr(vc, "source", None) and isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = new_vol / 100.0
+        await interaction.response.send_message(f"Volume set to `{new_vol}%`.", ephemeral=True)
+
+    @discord.ui.button(label="Vol +", style=discord.ButtonStyle.secondary, emoji="🔊", row=2)
+    async def vol_up_btn(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.guild is None:
+            return
+        state = self.cog.service.get_state(interaction.guild.id)
+        cur_pct = int(round(state.volume * 100)) if state.volume <= 2.0 else int(state.volume)
+        new_vol = min(150, cur_pct + 10)
+        await self.cog.service.set_volume(interaction.guild.id, new_vol)
+        vc = interaction.guild.voice_client
+        if vc and hasattr(vc, "set_volume"):
+            await vc.set_volume(int(new_vol))
+        elif vc and getattr(vc, "source", None) and isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = new_vol / 100.0
+        await interaction.response.send_message(f"Volume set to `{new_vol}%`.", ephemeral=True)
+
+    @discord.ui.select(
+        placeholder="Audio Filters",
+        row=3,
+        options=[
+            discord.SelectOption(label="Off", value="off", description="Clear all audio filters"),
+            discord.SelectOption(label="Bass Boost", value="bassboost", description="Enhance low-end bass"),
+            discord.SelectOption(label="Nightcore", value="nightcore", description="Faster tempo and higher pitch"),
+            discord.SelectOption(label="Vaporwave", value="vaporwave", description="Slower tempo and lower pitch"),
+        ],
+    )
+    async def filter_select(self, interaction: discord.Interaction, select: discord.ui.Select) -> None:
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if vc is None or not hasattr(vc, "set_filters"):
+            await interaction.response.send_message("Audio filters require an active Lavalink player.", ephemeral=True)
+            return
+        import wavelink  # type: ignore[import-not-found]
+
+        choice = select.values[0]
+        filters = wavelink.Filters()
+        if choice == "nightcore":
+            filters.timescale.set(speed=1.2, pitch=1.2, rate=1.0)
+        elif choice == "vaporwave":
+            filters.timescale.set(speed=0.85, pitch=0.85, rate=1.0)
+        elif choice == "bassboost":
+            filters.equalizer.set(bands=[{"band": 0, "gain": 0.25}, {"band": 1, "gain": 0.2}])
+        await vc.set_filters(filters)
+        await interaction.response.send_message(f"Applied filter: `{choice}`.", ephemeral=True)
 
 
 class Music(commands.Cog):
@@ -206,16 +289,45 @@ class Music(commands.Cog):
         self._player_messages: dict[int, discord.Message] = {}
         self._migrating_guilds: set[int] = set()
 
+    @staticmethod
+    def _vc_playing(vc: object) -> bool:
+        fn = getattr(vc, "is_playing", None)
+        return bool(fn()) if callable(fn) else bool(getattr(vc, "playing", False))
+
+    @staticmethod
+    def _vc_paused(vc: object) -> bool:
+        fn = getattr(vc, "is_paused", None)
+        return bool(fn()) if callable(fn) else bool(getattr(vc, "paused", False))
+
     def active_backend(self) -> str:
         return "lavalink" if self.node_manager.get_best_node() is not None else "yt-dlp"
 
+    async def _connect_nodes_background(self) -> None:
+        try:
+            await self.node_manager.connect_all(self.bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Background Lavalink connection failed: %s", exc)
+
     async def cog_load(self) -> None:
+        existing = getattr(self, "_lavalink_connect_task", None)
+        if existing is not None and not existing.done():
+            return
         nodes = load_lavalink_nodes_from_env()
         if nodes:
-            self.node_manager.register_nodes(nodes)
-            await self.node_manager.connect_all(self.bot)
+            if not getattr(self.node_manager, "_nodes", None):
+                self.node_manager.register_nodes(nodes)
+            self._lavalink_connect_task = asyncio.create_task(self._connect_nodes_background())
 
     async def cog_unload(self) -> None:
+        task = getattr(self, "_lavalink_connect_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         try:
             import wavelink  # type: ignore[import-not-found]
 
@@ -368,7 +480,19 @@ class Music(commands.Cog):
             await ctx.send(embed=success_embed("Added to Queue", f"**{track.title}** (Lavalink).", footer="TSUKINA • MUSIC"))
         else:
             await player.play(track)
-            await ctx.send(embed=success_embed("Playback Started", f"Loaded **{track.title}** (Lavalink).", footer="TSUKINA • MUSIC"))
+            t_info = Track(
+                title=getattr(track, "title", "Unknown Track"),
+                webpage_url=getattr(track, "uri", "") or "",
+                stream_url=getattr(track, "uri", "") or "",
+                duration=int((getattr(track, "length", 0) or 0) // 1000),
+                requester_id=ctx.author.id,
+                source="Lavalink",
+            )
+            state = self.service.get_state(ctx.guild.id)
+            embed = self._nowplaying_embed(t_info, len(player.queue), state.loop_mode, volume=state.volume)
+            view = MusicPlayerView(self, ctx.guild.id)
+            await self._upsert_player_message(ctx.guild.id, ctx.channel, embed, view)
+            await ctx.send(embed=success_embed("Playback Started", f"Loaded **{track.title}** (Lavalink).", footer="TSUKINA • MUSIC"), ephemeral=True)
 
     async def _ensure_voice(self, ctx: commands.Context) -> discord.VoiceClient | None:
         assert ctx.guild is not None
@@ -382,7 +506,14 @@ class Music(commands.Cog):
             if vc.channel.id != target_vc.id:
                 await ctx.send(embed=error_embed("Wrong Voice Channel", f"I am already connected to {vc.channel.mention}.", footer="TSUKINA • MUSIC"), ephemeral=True)
                 return None
-            return vc  # type: ignore[return-value]
+            if isinstance(vc, discord.VoiceClient):
+                return vc
+            try:
+                await vc.disconnect(force=True)
+            except Exception as exc:
+                logger.warning("Failed to disconnect incompatible voice client in guild %s: %s", ctx.guild.id, exc)
+                await ctx.send(embed=error_embed("Connection Failed", "Could not switch voice backend cleanly.", footer="TSUKINA • MUSIC"), ephemeral=True)
+                return None
 
         perms = target_vc.permissions_for(ctx.guild.me)
         if not perms.connect or not perms.speak:
@@ -452,24 +583,29 @@ class Music(commands.Cog):
         loop_mode: str,
         elapsed_sec: int = 0,
         volume: int = 100,
+        autoplay: bool = False,
     ) -> discord.Embed:
+        title_text = track.title if len(track.title) <= 64 else f"{track.title[:61]}..."
         bar = _progress_bar(elapsed_sec, track.duration)
         time_str = f"`{_fmt_duration(elapsed_sec)} / {_fmt_duration(track.duration)}`"
+        waveform = "`▁ ▂ ▃ ▄ ▅ ▆ ▇ █ ▆ ▄ ▂ ▁`"
+        auto_str = "On" if autoplay else "Off"
+        status_line = f"🎵 {queue_len} upcoming · Loop {loop_mode.title()} · Autoplay {auto_str} · Volume {volume}%"
         embed = cyber_embed(
-            "Now Playing",
-            f"**[{track.title}]({track.webpage_url})**\n{bar} {time_str}",
-            color=CYBER_VOID_PRIMARY,
+            title_text,
+            f"{waveform}\n{bar} {time_str}\n\n{status_line}",
+            color=0x10B981,
             footer="TSUKINA • MUSIC",
         )
+        embed.set_author(name=f"NOW PLAYING • {track.source.upper()}")
         banner_url = get_music_banner_gif_url()
         if banner_url:
             embed.set_image(url=banner_url)
         thumb = getattr(track, "thumbnail", None)
         if isinstance(thumb, str) and thumb.startswith(("https://", "http://")):
             embed.set_thumbnail(url=thumb)
-        add_safe_field(embed, "Artist / Source", track.source, inline=True)
         add_safe_field(embed, "Requester", f"<@{track.requester_id}>", inline=True)
-        add_safe_field(embed, "Volume / Loop", f"`{volume}%` • `{loop_mode}` (`{queue_len}` queued)", inline=True)
+        add_safe_field(embed, "Source", track.source, inline=True)
         return embed
 
     async def _cmd_play(self, ctx: commands.Context, query: str) -> None:
@@ -500,7 +636,7 @@ class Music(commands.Cog):
             return
 
         pos = await self.service.enqueue(ctx.guild.id, track)
-        if not vc.is_playing() and not vc.is_paused():
+        if not self._vc_playing(vc) and not self._vc_paused(vc):
             await self._play_next(ctx.guild, ctx.channel)
             await ctx.send(embed=success_embed("Playback Started", f"Loaded **{track.title}**.", footer="TSUKINA • MUSIC"), ephemeral=True)
         else:
@@ -509,7 +645,7 @@ class Music(commands.Cog):
     async def _cmd_pause(self, ctx: commands.Context) -> None:
         assert ctx.guild is not None
         vc = ctx.guild.voice_client
-        if vc and vc.is_playing():
+        if vc and self._vc_playing(vc):
             vc.pause()
             await ctx.send(embed=success_embed("Paused", "Playback paused.", footer="TSUKINA • MUSIC"))
         else:
@@ -518,7 +654,7 @@ class Music(commands.Cog):
     async def _cmd_resume(self, ctx: commands.Context) -> None:
         assert ctx.guild is not None
         vc = ctx.guild.voice_client
-        if vc and vc.is_paused():
+        if vc and self._vc_paused(vc):
             vc.resume()
             await ctx.send(embed=success_embed("Resumed", "Playback resumed.", footer="TSUKINA • MUSIC"))
         else:
@@ -527,7 +663,7 @@ class Music(commands.Cog):
     async def _cmd_skip(self, ctx: commands.Context) -> None:
         assert ctx.guild is not None
         vc = ctx.guild.voice_client
-        if vc and (vc.is_playing() or vc.is_paused()):
+        if vc and (self._vc_playing(vc) or self._vc_paused(vc)):
             vc.stop()
             await ctx.send(embed=success_embed("Skipped", "Skipped current track.", footer="TSUKINA • MUSIC"))
         else:
@@ -582,8 +718,12 @@ class Music(commands.Cog):
             await ctx.send(embed=error_embed("Invalid Volume", str(exc), footer="TSUKINA • MUSIC"), ephemeral=True)
             return
         vc = ctx.guild.voice_client
-        if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
-            vc.source.volume = vol
+        if vc is not None:
+            src = getattr(vc, "source", None)
+            if isinstance(src, discord.PCMVolumeTransformer):
+                src.volume = vol
+            elif hasattr(vc, "set_volume"):
+                await vc.set_volume(percent)
         await ctx.send(embed=success_embed("Volume Updated", f"Volume set to **{percent}%**.", footer="TSUKINA • MUSIC"))
 
     @commands.hybrid_group(name="music", description="Play music and manage the server queue.")
