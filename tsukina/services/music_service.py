@@ -131,13 +131,18 @@ class MusicService:
         def _extract() -> dict[str, Any]:
             import yt_dlp  # type: ignore[import-not-found]
 
-            opts = {
+            import os
+
+            opts: dict[str, Any] = {
                 "format": "bestaudio*/best",
                 "noplaylist": True,
                 "quiet": True,
                 "default_search": "ytsearch",
                 "extract_flat": False,
             }
+            cookies_file = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+            if cookies_file and os.path.isfile(cookies_file):
+                opts["cookiefile"] = cookies_file
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(cleaned, download=False)
                 if isinstance(info, dict) and "entries" in info:
