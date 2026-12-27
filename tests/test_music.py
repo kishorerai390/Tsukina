@@ -861,3 +861,32 @@ async def test_ensure_voice_replaces_wavelink_player_with_voice_client() -> None
     guild.voice_client = None
     target_ch.connect = AsyncMock(side_effect=RuntimeError("connect fail"))
     assert await cog._ensure_voice(ctx) is None
+
+
+def test_load_lavalink_nodes_from_env_diagnostics() -> None:
+    from tsukina.services.lavalink_service import load_lavalink_nodes_from_env
+
+    # Disabled
+    assert load_lavalink_nodes_from_env({"LAVALINK_ENABLED": "false"}) == []
+    # Enabled with empty nodes
+    assert load_lavalink_nodes_from_env({"LAVALINK_ENABLED": "true"}) == []
+    # Invalid port skipped safely
+    assert load_lavalink_nodes_from_env({
+        "LAVALINK_ENABLED": "true",
+        "LAVALINK_NODE_1_HOST": "lavalink.example.com",
+        "LAVALINK_NODE_1_PORT": "not-a-port",
+    }) == []
+    # Valid secure CrateHost-style node
+    nodes = load_lavalink_nodes_from_env({
+        "LAVALINK_ENABLED": "true",
+        "LAVALINK_NODE_1_HOST": "lavalink-free.cratehost.in",
+        "LAVALINK_NODE_1_PORT": "443",
+        "LAVALINK_NODE_1_PASSWORD": "secret",
+        "LAVALINK_NODE_1_IDENTIFIER": "primary",
+        "LAVALINK_NODE_1_SECURE": "true",
+    })
+    assert len(nodes) == 1
+    assert nodes[0].identifier == "primary"
+    assert nodes[0].host == "lavalink-free.cratehost.in"
+    assert nodes[0].port == 443
+    assert nodes[0].secure is True

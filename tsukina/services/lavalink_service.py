@@ -70,6 +70,7 @@ def load_lavalink_nodes_from_env(env: dict[str, str] | None = None) -> list[Lava
     source = env if env is not None else os.environ
     enabled = source.get("LAVALINK_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
     if not enabled:
+        logger.info("Lavalink disabled (LAVALINK_ENABLED is not true).")
         return []
 
     nodes: list[LavalinkNodeConfig] = []
@@ -78,17 +79,32 @@ def load_lavalink_nodes_from_env(env: dict[str, str] | None = None) -> list[Lava
         if not host:
             continue
         port_raw = source.get(f"LAVALINK_NODE_{idx}_PORT", "2333").strip()
+        try:
+            port = int(port_raw)
+        except ValueError:
+            logger.warning("Skipping Lavalink node %d: invalid LAVALINK_NODE_%d_PORT.", idx, idx)
+            continue
         password = source.get(f"LAVALINK_NODE_{idx}_PASSWORD", "")
-        identifier = source.get(f"LAVALINK_NODE_{idx}_IDENTIFIER", f"node-{idx}").strip()
+        if not password:
+            logger.warning("Lavalink node %d is missing LAVALINK_NODE_%d_PASSWORD.", idx, idx)
+        identifier = source.get(f"LAVALINK_NODE_{idx}_IDENTIFIER", f"node-{idx}").strip() or f"node-{idx}"
         secure = source.get(f"LAVALINK_NODE_{idx}_SECURE", "false").strip().lower() in {"1", "true", "yes"}
         nodes.append(
             LavalinkNodeConfig(
                 identifier=identifier,
                 host=host,
-                port=int(port_raw),
+                port=port,
                 password=password,
                 secure=secure,
             )
+        )
+    if not nodes:
+        logger.warning("LAVALINK_ENABLED=true but no LAVALINK_NODE_<N>_HOST entries were found.")
+    else:
+        logger.info(
+            "Loaded %d Lavalink node(s): %s",
+            len(nodes),
+            ", ".join(f"{n.identifier} ({n.host}:{n.port}, secure={n.secure})" for n in nodes),
         )
     return nodes
 
