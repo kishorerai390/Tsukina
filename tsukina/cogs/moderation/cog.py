@@ -641,6 +641,72 @@ class Moderation(commands.Cog):
             )
         )
 
+    _DANGEROUS_ROLE_PERMS: tuple[str, ...] = (
+        "administrator",
+        "manage_guild",
+        "manage_roles",
+        "manage_channels",
+        "ban_members",
+        "kick_members",
+    )
+
+    @classmethod
+    def _dangerous_role_permissions(cls, role: discord.Role) -> list[str]:
+        perms = getattr(role, "permissions", None)
+        if perms is None:
+            return []
+        return [
+            p.replace("_", " ").title()
+            for p in cls._DANGEROUS_ROLE_PERMS
+            if bool(getattr(perms, p, False)) is True
+        ]
+
+    @staticmethod
+    def _extract_retry_after(exc: discord.HTTPException) -> float:
+        retry = getattr(exc, "retry_after", None)
+        if isinstance(retry, (int, float)) and retry > 0:
+            return min(float(retry), 30.0)
+        resp = getattr(exc, "response", None)
+        headers = getattr(resp, "headers", None)
+        if headers is not None:
+            raw = headers.get("Retry-After")
+            if raw is not None:
+                try:
+                    val = float(raw)
+                    if val > 0:
+                        return min(val, 30.0)
+                except (TypeError, ValueError):
+                    pass
+        return 1.0
+
+    async def _log_roleall_audit(
+        self,
+        guild_id: int,
+        actor_id: int,
+        action: str,
+        details: str,
+    ) -> None:
+        db = getattr(self.bot, "db", None)
+        if db is None or getattr(db, "connection", None) is None:
+            return
+        try:
+            await db.log_audit(guild_id, actor_id, action, details)
+        except Exception as exc:
+            logger.warning("Failed to log roleall audit entry in guild %s: %s", guild_id, exc)
+
+    @staticmethod
+    async def _deliver_roleall_summary(ctx: commands.Context, embed: discord.Embed) -> None:
+        try:
+            await ctx.send(embed=embed)
+        except (discord.NotFound, discord.HTTPException) as exc:
+            logger.warning("Primary roleall summary send failed (%s); falling back to channel.send.", exc)
+            channel = getattr(ctx, "channel", None)
+            if channel is not None and callable(getattr(channel, "send", None)):
+                try:
+                    await channel.send(embed=embed)
+                except discord.HTTPException as ch_exc:
+                    logger.warning("Channel fallback for roleall summary also failed: %s", ch_exc)
+
     @commands.hybrid_command(
         name="roleall",
         aliases=["rolehumans"],
@@ -676,7 +742,48 @@ class Moderation(commands.Cog):
 
         validate_role_hierarchy(ctx.guild, ctx.author, bot_member, role)
 
+        # Phase 2: Require explicit confirmation for privileged roles
+        dangerous_perms = self._dangerous_role_permissions(role)
+        if dangerous_perms:
+            confirm_view = ConfirmActionView(ctx.author.id, timeout=30.0)
+            perm_list = ", ".join(f"`{p}`" for p in dangerous_perms)
+            await ctx.send(
+                embed=cyber_embed(
+                    "Privileged Role Confirmation",
+                    f"{role.mention} grants elevated permission(s): {perm_list}.\n\n"
+                    "Confirm that you want to assign this role to **every human member** in the server.",
+                    color=CYBER_VOID_WARNING,
+                ),
+                view=confirm_view,
+                ephemeral=True,
+            )
+            await confirm_view.wait()
+            if confirm_view.confirmed is not True:
+                await self._log_roleall_audit(
+                    ctx.guild.id,
+                    ctx.author.id,
+                    "moderation.roleall.cancelled",
+                    f"role={role.id} reason=privileged_confirmation_declined",
+                )
+                await self._deliver_roleall_summary(
+                    ctx,
+                    error_embed("Cancelled", "Bulk role assignment was cancelled before starting."),
+                )
+                return
+
         await ctx.defer()
+
+        # Phase 5: Member intent and chunking check
+        cache_warning: str | None = None
+        intents = getattr(self.bot, "intents", None)
+        if intents is not None and getattr(intents, "members", True) is False:
+            cache_warning = "Server Members Intent is disabled; member list may be incomplete."
+        elif getattr(ctx.guild, "chunked", True) is False and callable(getattr(ctx.guild, "chunk", None)):
+            try:
+                await ctx.guild.chunk(cache=True)
+            except Exception as exc:
+                logger.warning("Failed to chunk guild %s for roleall: %s", ctx.guild.id, exc)
+                cache_warning = "Member cache could not be fully loaded; some offline members may be skipped."
 
         bots_ignored = 0
         already_had = 0
@@ -692,44 +799,116 @@ class Moderation(commands.Cog):
 
         added = 0
         failed = 0
-        for member in targets:
-            try:
-                await member.add_roles(
-                    role,
-                    reason=f"Bulk roleall by {ctx.author} ({ctx.author.id})",
-                )
-                added += 1
-            except discord.HTTPException as exc:
-                failed += 1
-                logger.warning(
-                    "roleall failed for member %s in guild %s (role %s): %s",
-                    member.id,
-                    ctx.guild.id,
-                    role.id,
-                    exc,
-                )
-            await asyncio.sleep(0.05)
+        departed = 0
+        remaining = len(targets)
+        status = "completed"
+        abort_reason: str | None = None
+        delay = 0.25
 
-        db = getattr(self.bot, "db", None)
-        if db is not None and getattr(db, "connection", None) is not None:
-            try:
-                await db.log_audit(
-                    ctx.guild.id,
-                    ctx.author.id,
-                    "moderation.roleall",
-                    f"role={role.id} added={added} already_had={already_had} failed={failed} bots_ignored={bots_ignored}",
-                )
-            except Exception as exc:
-                logger.warning("Failed to log roleall audit entry in guild %s: %s", ctx.guild.id, exc)
+        try:
+            for member in targets:
+                try:
+                    await member.add_roles(
+                        role,
+                        reason=f"Bulk roleall by {ctx.author} ({ctx.author.id})",
+                    )
+                    added += 1
+                    delay = max(0.25, delay * 0.9)
+                except discord.HTTPException as exc:
+                    err_code = getattr(exc, "code", None)
+                    err_status = getattr(exc, "status", None)
 
-        summary = (
-            f"**Role:** {role.mention}\n"
-            f"**Added:** `{added}`\n"
-            f"**Already Had Role:** `{already_had}`\n"
-            f"**Failed:** `{failed}`\n"
-            f"**Bots Ignored:** `{bots_ignored}`"
+                    if err_code == 10011 or (err_status == 404 and err_code != 10007):
+                        status = "aborted_role_deleted"
+                        abort_reason = "The target role was deleted during execution."
+                        logger.warning("Aborting roleall in guild %s: role %s deleted.", ctx.guild.id, role.id)
+                        break
+
+                    if err_code == 50013 or (err_status == 403 and err_code != 10007):
+                        status = "aborted_missing_permissions"
+                        abort_reason = "Bot lost Manage Roles permission or role hierarchy changed during execution."
+                        logger.warning("Aborting roleall in guild %s: missing permissions for role %s.", ctx.guild.id, role.id)
+                        break
+
+                    if err_code == 10007:
+                        departed += 1
+                        remaining -= 1
+                        logger.info("Skipping departed member %s during roleall in guild %s.", member.id, ctx.guild.id)
+                        continue
+
+                    if err_status == 429:
+                        wait_for = self._extract_retry_after(exc)
+                        delay = min(2.0, max(delay * 1.5, wait_for))
+                        logger.warning("Rate limited during roleall in guild %s; waiting %.2fs.", ctx.guild.id, wait_for)
+                        await asyncio.sleep(wait_for)
+                        try:
+                            await member.add_roles(
+                                role,
+                                reason=f"Bulk roleall by {ctx.author} ({ctx.author.id})",
+                            )
+                            added += 1
+                        except discord.HTTPException as retry_exc:
+                            retry_code = getattr(retry_exc, "code", None)
+                            if retry_code == 10007:
+                                departed += 1
+                            else:
+                                failed += 1
+                                logger.warning("roleall retry failed for member %s in guild %s: %s", member.id, ctx.guild.id, retry_exc)
+                    else:
+                        failed += 1
+                        logger.warning(
+                            "roleall failed for member %s in guild %s (role %s): %s",
+                            member.id,
+                            ctx.guild.id,
+                            role.id,
+                            exc,
+                        )
+
+                remaining -= 1
+                await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            status = "cancelled"
+            abort_reason = "Operation was cancelled before completion."
+            raise
+        finally:
+            audit_details = (
+                f"status={status} role={role.id} added={added} "
+                f"already_had={already_had} departed={departed} failed={failed} "
+                f"remaining={remaining} bots_ignored={bots_ignored}"
+            )
+            await self._log_roleall_audit(
+                ctx.guild.id,
+                ctx.author.id,
+                "moderation.roleall",
+                audit_details,
+            )
+
+        summary_lines = [
+            f"**Status:** `{status}`",
+            f"**Role:** {role.mention}",
+            f"**Added:** `{added}`",
+            f"**Already Had Role:** `{already_had}`",
+            f"**Departed:** `{departed}`",
+            f"**Failed:** `{failed}`",
+            f"**Remaining:** `{remaining}`",
+            f"**Bots Ignored:** `{bots_ignored}`",
+        ]
+        if abort_reason:
+            summary_lines.append(f"\n**Stopped Early:** {abort_reason}")
+        if cache_warning:
+            summary_lines.append(f"\n**Warning:** {cache_warning}")
+
+        summary_title = (
+            "Bulk Role Assignment Complete"
+            if status == "completed"
+            else "Bulk Role Assignment Stopped Early"
         )
-        await ctx.send(embed=success_embed("Bulk Role Assignment Complete", summary))
+        embed = (
+            success_embed(summary_title, "\n".join(summary_lines))
+            if status == "completed"
+            else cyber_embed(summary_title, "\n".join(summary_lines), color=CYBER_VOID_WARNING)
+        )
+        await self._deliver_roleall_summary(ctx, embed)
 
     # ------------------------------------------------------------------
     # Case Management

@@ -262,57 +262,91 @@ async def test_confirm_action_view_hardening() -> None:
     owner.response.defer.assert_awaited_once()
 
 
+def _make_role_for_roleall(
+    role_id: int,
+    position: int,
+    *,
+    default: bool = False,
+    managed: bool = False,
+    perms: discord.Permissions | None = None,
+    name: str = "Member",
+) -> MagicMock:
+    r = MagicMock(
+        spec=discord.Role,
+        id=role_id,
+        position=position,
+        managed=managed,
+        mention=f"<@&{role_id}>",
+        name=name,
+        permissions=perms if perms is not None else discord.Permissions.none(),
+    )
+    r.is_default = lambda: default
+    r.__ge__ = lambda self, other: position >= other.position
+    r.__le__ = lambda self, other: position <= other.position
+    r.__gt__ = lambda self, other: position > other.position
+    r.__lt__ = lambda self, other: position < other.position
+    return r
+
+
+def _make_http_exc(status: int, code: int, message: str = "err", headers: dict | None = None) -> discord.HTTPException:
+    resp = MagicMock(status=status, reason=message, headers=headers or {})
+    exc = discord.HTTPException(resp, message)
+    exc.code = code
+    return exc
+
+
+def _make_roleall_ctx(
+    guild: MagicMock,
+    author: MagicMock,
+) -> MagicMock:
+    ctx = MagicMock()
+    ctx.guild = guild
+    ctx.author = author
+    ctx.defer = AsyncMock()
+    ctx.send = AsyncMock()
+    ctx.channel = MagicMock(send=AsyncMock())
+    return ctx
+
+
 @pytest.mark.asyncio
-async def test_roleall_humans_only_and_validations() -> None:
+async def test_roleall_humans_only_and_validations(monkeypatch: pytest.MonkeyPatch) -> None:
     from tsukina.cogs.moderation.cog import Moderation
+
+    monkeypatch.setattr("tsukina.cogs.moderation.cog.asyncio.sleep", AsyncMock())
 
     bot = MagicMock()
     bot.db = None
+    bot.intents = MagicMock(members=True)
     cog = Moderation(bot)
 
-    role_valid = MagicMock(spec=discord.Role, id=50, position=2, managed=False, mention="<@&50>", name="Member")
-    role_valid.is_default = lambda: False
-    role_valid.__ge__ = lambda self, other: 2 >= other.position
+    role_valid = _make_role_for_roleall(50, position=2)
+    role_default = _make_role_for_roleall(1, position=0, default=True, name="@everyone")
+    role_managed = _make_role_for_roleall(2, position=2, managed=True, name="BotRole")
 
-    role_default = MagicMock(spec=discord.Role, id=1, position=0, managed=False, mention="@everyone", name="@everyone")
-    role_default.is_default = lambda: True
-
-    role_managed = MagicMock(spec=discord.Role, id=2, position=2, managed=True, mention="<@&2>", name="BotRole")
-    role_managed.is_default = lambda: False
-
-    top_role = MagicMock(spec=discord.Role, position=10)
+    top_role = _make_role_for_roleall(99, position=10, name="Top")
     author = MagicMock(spec=discord.Member, id=100, top_role=top_role)
     author.guild_permissions = discord.Permissions(manage_roles=True)
     bot_member = MagicMock(spec=discord.Member, id=200, top_role=top_role)
     bot_member.guild_permissions = discord.Permissions(manage_roles=True)
 
-    # Build 4 members: 1 bot, 1 human already having role, 1 human ok, 1 human HTTP failure
     m_bot = MagicMock(spec=discord.Member, id=10, bot=True, roles=[])
     m_bot.add_roles = AsyncMock()
     m_has = MagicMock(spec=discord.Member, id=11, bot=False, roles=[role_valid])
     m_has.add_roles = AsyncMock()
     m_ok = MagicMock(spec=discord.Member, id=12, bot=False, roles=[])
     m_ok.add_roles = AsyncMock()
-    resp = MagicMock(status=403, reason="Forbidden")
     m_fail = MagicMock(spec=discord.Member, id=13, bot=False, roles=[])
-    m_fail.add_roles = AsyncMock(side_effect=discord.HTTPException(resp, "forbidden"))
+    m_fail.add_roles = AsyncMock(side_effect=_make_http_exc(500, 0, "server error"))
 
-    guild = MagicMock(spec=discord.Guild, id=1, owner_id=100, me=bot_member, members=[m_bot, m_has, m_ok, m_fail])
-    ctx = MagicMock()
-    ctx.guild = guild
-    ctx.author = author
-    ctx.defer = AsyncMock()
-    ctx.send = AsyncMock()
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=100, me=bot_member, chunked=True, members=[m_bot, m_has, m_ok, m_fail])
+    ctx = _make_roleall_ctx(guild, author)
 
-    # Reject @everyone
     await cog.roleall.callback(cog, ctx, role_default)
     assert ctx.send.call_args.kwargs["embed"].title == "Invalid Role"
 
-    # Reject managed role
     await cog.roleall.callback(cog, ctx, role_managed)
     assert ctx.send.call_args.kwargs["embed"].title == "Invalid Role"
 
-    # Assign valid role to humans only
     await cog.roleall.callback(cog, ctx, role_valid)
     ctx.defer.assert_awaited_once()
     m_bot.add_roles.assert_not_awaited()
@@ -327,3 +361,180 @@ async def test_roleall_humans_only_and_validations() -> None:
     assert "**Already Had Role:** `1`" in desc
     assert "**Failed:** `1`" in desc
     assert "**Bots Ignored:** `1`" in desc
+
+
+@pytest.mark.asyncio
+async def test_roleall_permission_and_hierarchy_denials() -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+    from tsukina.services.moderation_service import ModerationPermissionError
+
+    bot = MagicMock()
+    bot.db = None
+    cog = Moderation(bot)
+
+    low_top = _make_role_for_roleall(90, position=3)
+    high_top = _make_role_for_roleall(99, position=10)
+    target_role = _make_role_for_roleall(50, position=5)
+
+    # 1. Moderator lacks manage_roles
+    no_perm_mod = MagicMock(spec=discord.Member, id=100, top_role=high_top)
+    no_perm_mod.guild_permissions = discord.Permissions.none()
+    ok_bot = MagicMock(spec=discord.Member, id=200, top_role=high_top)
+    ok_bot.guild_permissions = discord.Permissions(manage_roles=True)
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=999, me=ok_bot, members=[])
+    with pytest.raises(ModerationPermissionError):
+        await cog.roleall.callback(cog, _make_roleall_ctx(guild, no_perm_mod), target_role)
+
+    # 2. Bot lacks manage_roles
+    ok_mod = MagicMock(spec=discord.Member, id=100, top_role=high_top)
+    ok_mod.guild_permissions = discord.Permissions(manage_roles=True)
+    no_perm_bot = MagicMock(spec=discord.Member, id=200, top_role=high_top)
+    no_perm_bot.guild_permissions = discord.Permissions.none()
+    guild.me = no_perm_bot
+    with pytest.raises(ModerationPermissionError):
+        await cog.roleall.callback(cog, _make_roleall_ctx(guild, ok_mod), target_role)
+
+    # 3. Role hierarchy violation (bot top role too low)
+    low_bot = MagicMock(spec=discord.Member, id=200, top_role=low_top)
+    low_bot.guild_permissions = discord.Permissions(manage_roles=True)
+    guild.me = low_bot
+    with pytest.raises(ModerationPermissionError):
+        await cog.roleall.callback(cog, _make_roleall_ctx(guild, ok_mod), target_role)
+
+
+@pytest.mark.asyncio
+async def test_roleall_privileged_role_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+    from tsukina.ui.views import ConfirmActionView
+
+    monkeypatch.setattr("tsukina.cogs.moderation.cog.asyncio.sleep", AsyncMock())
+
+    db = MagicMock(connection=object(), log_audit=AsyncMock())
+    bot = MagicMock(db=db, intents=MagicMock(members=True))
+    cog = Moderation(bot)
+
+    admin_role = _make_role_for_roleall(50, position=2, perms=discord.Permissions(administrator=True))
+    top_role = _make_role_for_roleall(99, position=10)
+    author = MagicMock(spec=discord.Member, id=100, top_role=top_role)
+    author.guild_permissions = discord.Permissions(manage_roles=True)
+    bot_member = MagicMock(spec=discord.Member, id=200, top_role=top_role)
+    bot_member.guild_permissions = discord.Permissions(manage_roles=True)
+    m_ok = MagicMock(spec=discord.Member, id=12, bot=False, roles=[])
+    m_ok.add_roles = AsyncMock()
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=100, me=bot_member, chunked=True, members=[m_ok])
+
+    # Declined confirmation aborts before defer/assign
+    ctx_cancel = _make_roleall_ctx(guild, author)
+    orig_wait = ConfirmActionView.wait
+
+    async def _decline(self):
+        self.confirmed = False
+
+    monkeypatch.setattr(ConfirmActionView, "wait", _decline)
+    await cog.roleall.callback(cog, ctx_cancel, admin_role)
+    m_ok.add_roles.assert_not_awaited()
+    assert ctx_cancel.send.call_args.kwargs["embed"].title == "Cancelled"
+
+    # Accepted confirmation proceeds
+    async def _accept(self):
+        self.confirmed = True
+
+    monkeypatch.setattr(ConfirmActionView, "wait", _accept)
+    ctx_ok = _make_roleall_ctx(guild, author)
+    await cog.roleall.callback(cog, ctx_ok, admin_role)
+    m_ok.add_roles.assert_awaited_once()
+    monkeypatch.setattr(ConfirmActionView, "wait", orig_wait)
+
+
+@pytest.mark.asyncio
+async def test_roleall_fatal_errors_departed_and_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+
+    monkeypatch.setattr("tsukina.cogs.moderation.cog.asyncio.sleep", AsyncMock())
+
+    db = MagicMock(connection=object(), log_audit=AsyncMock())
+    bot = MagicMock(db=db, intents=MagicMock(members=True))
+    cog = Moderation(bot)
+
+    role = _make_role_for_roleall(50, position=2)
+    top_role = _make_role_for_roleall(99, position=10)
+    author = MagicMock(spec=discord.Member, id=100, top_role=top_role)
+    author.guild_permissions = discord.Permissions(manage_roles=True)
+    bot_member = MagicMock(spec=discord.Member, id=200, top_role=top_role)
+    bot_member.guild_permissions = discord.Permissions(manage_roles=True)
+
+    # 1. Deleted role (10011) aborts immediately without calling remaining members
+    m1 = MagicMock(spec=discord.Member, id=1, bot=False, roles=[], add_roles=AsyncMock(side_effect=_make_http_exc(404, 10011, "Unknown Role")))
+    m2 = MagicMock(spec=discord.Member, id=2, bot=False, roles=[], add_roles=AsyncMock())
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=100, me=bot_member, chunked=True, members=[m1, m2])
+    ctx = _make_roleall_ctx(guild, author)
+    await cog.roleall.callback(cog, ctx, role)
+    m2.add_roles.assert_not_awaited()
+    assert "aborted_role_deleted" in (ctx.send.call_args.kwargs["embed"].description or "")
+
+    # 2. Bot permission loss (50013) aborts immediately
+    m1.add_roles = AsyncMock(side_effect=_make_http_exc(403, 50013, "Missing Permissions"))
+    m2.add_roles = AsyncMock()
+    ctx2 = _make_roleall_ctx(guild, author)
+    await cog.roleall.callback(cog, ctx2, role)
+    m2.add_roles.assert_not_awaited()
+    assert "aborted_missing_permissions" in (ctx2.send.call_args.kwargs["embed"].description or "")
+
+    # 3. Departed member (10007) does NOT abort; rate limit (429) retries once and succeeds
+    m1.add_roles = AsyncMock(side_effect=_make_http_exc(404, 10007, "Unknown Member"))
+    m2.add_roles = AsyncMock(side_effect=[_make_http_exc(429, 0, "rate limited", headers={"Retry-After": "0.1"}), None])
+    ctx3 = _make_roleall_ctx(guild, author)
+    await cog.roleall.callback(cog, ctx3, role)
+    desc3 = ctx3.send.call_args.kwargs["embed"].description or ""
+    assert "**Departed:** `1`" in desc3
+    assert "**Added:** `1`" in desc3
+    assert "**Status:** `completed`" in desc3
+
+
+@pytest.mark.asyncio
+async def test_roleall_webhook_expiry_db_failure_cancel_chunk_and_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from tsukina.cogs.moderation.cog import Moderation
+    from tsukina.core.cooldowns import CooldownManager
+    from tsukina.core.errors import CommandCooldownError
+
+    monkeypatch.setattr("tsukina.cogs.moderation.cog.asyncio.sleep", AsyncMock())
+
+    # DB logging raises -> must NOT break command summary
+    db = MagicMock(connection=object(), log_audit=AsyncMock(side_effect=RuntimeError("db down")))
+    bot = MagicMock(db=db, intents=MagicMock(members=True))
+    cog = Moderation(bot)
+
+    role = _make_role_for_roleall(50, position=2)
+    top_role = _make_role_for_roleall(99, position=10)
+    author = MagicMock(spec=discord.Member, id=100, top_role=top_role)
+    author.guild_permissions = discord.Permissions(manage_roles=True)
+    bot_member = MagicMock(spec=discord.Member, id=200, top_role=top_role)
+    bot_member.guild_permissions = discord.Permissions(manage_roles=True)
+
+    # Large member collection + unchunked guild -> calls chunk()
+    large_members = [MagicMock(spec=discord.Member, id=i, bot=False, roles=[], add_roles=AsyncMock()) for i in range(1, 51)]
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=100, me=bot_member, chunked=False, chunk=AsyncMock(), members=large_members)
+
+    # Expired interaction webhook falls back to ctx.channel.send
+    ctx = _make_roleall_ctx(guild, author)
+    ctx.send = AsyncMock(side_effect=_make_http_exc(404, 10062, "Unknown Interaction"))
+    await cog.roleall.callback(cog, ctx, role)
+    guild.chunk.assert_awaited_once()
+    ctx.channel.send.assert_awaited_once()
+    assert "**Added:** `50`" in (ctx.channel.send.call_args.kwargs["embed"].description or "")
+
+    # Cancellation re-raises CancelledError AND logs partial audit entry
+    db.log_audit = AsyncMock()
+    m_cancel = MagicMock(spec=discord.Member, id=1, bot=False, roles=[], add_roles=AsyncMock(side_effect=asyncio.CancelledError()))
+    guild_c = MagicMock(spec=discord.Guild, id=2, owner_id=100, me=bot_member, chunked=True, members=[m_cancel])
+    with pytest.raises(asyncio.CancelledError):
+        await cog.roleall.callback(cog, _make_roleall_ctx(guild_c, author), role)
+    db.log_audit.assert_awaited_once()
+    assert "status=cancelled" in db.log_audit.call_args.args[3]
+
+    # Cooldown enforcement
+    cm = CooldownManager()
+    assert cm.check_and_trigger("roleall", "guild", 1, rate=1, per=30.0) == 0.0
+    with pytest.raises(CommandCooldownError):
+        cm.check_and_trigger("roleall", "guild", 1, rate=1, per=30.0)
