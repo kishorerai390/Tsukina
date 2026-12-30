@@ -23,6 +23,8 @@ class Track:
     requester_id: int
     source: str = "YouTube"
     http_headers: dict[str, str] = field(default_factory=dict)
+    thumbnail: str | None = None
+    author: str | None = None
 
 
 @dataclass(slots=True)
@@ -34,6 +36,8 @@ class GuildMusicState:
     loop_mode: str = "off"
     volume: float = 0.5
     stay_247: bool = False
+    autoplay: bool = False
+    started_at: float | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -67,10 +71,23 @@ class MusicService:
                     state.queue.append(state.current)
             if not state.queue:
                 state.current = None
+                state.started_at = None
                 return None
             nxt = state.queue.popleft()
             state.current = nxt
             return nxt
+
+    async def play_previous(self, guild_id: int) -> Track | None:
+        state = self.get_state(guild_id)
+        async with state.lock:
+            if not state.history:
+                return None
+            prev = state.history.pop()
+            if state.current is not None:
+                state.queue.appendleft(state.current)
+            state.current = None
+            state.queue.appendleft(prev)
+            return prev
 
     async def remove_at(self, guild_id: int, index: int) -> Track:
         state = self.get_state(guild_id)
@@ -122,6 +139,8 @@ class MusicService:
             state.queue.clear()
             state.current = None
             state.loop_mode = "off"
+            state.autoplay = False
+            state.started_at = None
 
     async def resolve_track(self, query: str, requester_id: int) -> Track:
         cleaned = query.strip()
@@ -172,6 +191,10 @@ class MusicService:
             for k, v in raw_headers.items()
             if k in _SAFE_HEADERS and v is not None
         }
+        raw_thumb = data.get("thumbnail")
+        thumb = str(raw_thumb).strip() if isinstance(raw_thumb, str) and raw_thumb.strip().startswith(("https://", "http://")) else None
+        raw_author = data.get("artist") or data.get("uploader") or data.get("channel")
+        author = str(raw_author).strip() if raw_author else None
         return Track(
             title=str(data.get("title") or "Unknown Track"),
             stream_url=stream_url,
@@ -180,4 +203,6 @@ class MusicService:
             requester_id=requester_id,
             source=str(data.get("extractor_key") or "YouTube"),
             http_headers=safe_headers,
+            thumbnail=thumb,
+            author=author,
         )
