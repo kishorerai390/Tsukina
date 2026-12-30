@@ -150,7 +150,7 @@ async def test_moderation_extension_loading_and_commands(tmp_path: Path) -> None
         "ban", "unban", "kick", "timeout", "untimeout",
         "warn", "warnings", "clearwarnings",
         "purge", "slowmode", "lock", "unlock",
-        "nick", "role", "modlogs", "case",
+        "nick", "role", "roleall", "modlogs", "case",
     }
     loaded_names = {c.name for c in bot.commands}
     assert expected_mod.issubset(loaded_names)
@@ -260,3 +260,70 @@ async def test_confirm_action_view_hardening() -> None:
     await view.cancel_button.callback(owner)
     assert view.confirmed is True
     owner.response.defer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_roleall_humans_only_and_validations() -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+
+    bot = MagicMock()
+    bot.db = None
+    cog = Moderation(bot)
+
+    role_valid = MagicMock(spec=discord.Role, id=50, position=2, managed=False, mention="<@&50>", name="Member")
+    role_valid.is_default = lambda: False
+    role_valid.__ge__ = lambda self, other: 2 >= other.position
+
+    role_default = MagicMock(spec=discord.Role, id=1, position=0, managed=False, mention="@everyone", name="@everyone")
+    role_default.is_default = lambda: True
+
+    role_managed = MagicMock(spec=discord.Role, id=2, position=2, managed=True, mention="<@&2>", name="BotRole")
+    role_managed.is_default = lambda: False
+
+    top_role = MagicMock(spec=discord.Role, position=10)
+    author = MagicMock(spec=discord.Member, id=100, top_role=top_role)
+    author.guild_permissions = discord.Permissions(manage_roles=True)
+    bot_member = MagicMock(spec=discord.Member, id=200, top_role=top_role)
+    bot_member.guild_permissions = discord.Permissions(manage_roles=True)
+
+    # Build 4 members: 1 bot, 1 human already having role, 1 human ok, 1 human HTTP failure
+    m_bot = MagicMock(spec=discord.Member, id=10, bot=True, roles=[])
+    m_bot.add_roles = AsyncMock()
+    m_has = MagicMock(spec=discord.Member, id=11, bot=False, roles=[role_valid])
+    m_has.add_roles = AsyncMock()
+    m_ok = MagicMock(spec=discord.Member, id=12, bot=False, roles=[])
+    m_ok.add_roles = AsyncMock()
+    resp = MagicMock(status=403, reason="Forbidden")
+    m_fail = MagicMock(spec=discord.Member, id=13, bot=False, roles=[])
+    m_fail.add_roles = AsyncMock(side_effect=discord.HTTPException(resp, "forbidden"))
+
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=100, me=bot_member, members=[m_bot, m_has, m_ok, m_fail])
+    ctx = MagicMock()
+    ctx.guild = guild
+    ctx.author = author
+    ctx.defer = AsyncMock()
+    ctx.send = AsyncMock()
+
+    # Reject @everyone
+    await cog.roleall.callback(cog, ctx, role_default)
+    assert ctx.send.call_args.kwargs["embed"].title == "Invalid Role"
+
+    # Reject managed role
+    await cog.roleall.callback(cog, ctx, role_managed)
+    assert ctx.send.call_args.kwargs["embed"].title == "Invalid Role"
+
+    # Assign valid role to humans only
+    await cog.roleall.callback(cog, ctx, role_valid)
+    ctx.defer.assert_awaited_once()
+    m_bot.add_roles.assert_not_awaited()
+    m_has.add_roles.assert_not_awaited()
+    m_ok.add_roles.assert_awaited_once()
+    m_fail.add_roles.assert_awaited_once()
+
+    summary_embed = ctx.send.call_args.kwargs["embed"]
+    assert summary_embed.title == "Bulk Role Assignment Complete"
+    desc = summary_embed.description or ""
+    assert "**Added:** `1`" in desc
+    assert "**Already Had Role:** `1`" in desc
+    assert "**Failed:** `1`" in desc
+    assert "**Bots Ignored:** `1`" in desc

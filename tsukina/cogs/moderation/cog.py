@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 
@@ -639,6 +640,96 @@ class Moderation(commands.Cog):
                 f"**User:** {member.mention}\n**Role:** {role.mention}\n**Record:** {case_text}",
             )
         )
+
+    @commands.hybrid_command(
+        name="roleall",
+        aliases=["rolehumans"],
+        description="Add a role to all human members in the server.",
+    )
+    @guild_only()
+    @scoped_cooldown(rate=1, per=30.0, scope="guild")
+    async def roleall(
+        self,
+        ctx: commands.Context,
+        role: discord.Role,
+    ) -> None:
+        assert ctx.guild is not None and isinstance(ctx.author, discord.Member)
+        bot_member = ctx.guild.me
+        validate_moderator_permissions(ctx.author, "manage_roles")
+        validate_bot_permissions(bot_member, "manage_roles")
+
+        if role.is_default():
+            await ctx.send(
+                embed=error_embed("Invalid Role", "Cannot assign the `@everyone` role."),
+                ephemeral=True,
+            )
+            return
+        if role.managed:
+            await ctx.send(
+                embed=error_embed(
+                    "Invalid Role",
+                    f"{role.mention} is managed by an integration or bot and cannot be assigned manually.",
+                ),
+                ephemeral=True,
+            )
+            return
+
+        validate_role_hierarchy(ctx.guild, ctx.author, bot_member, role)
+
+        await ctx.defer()
+
+        bots_ignored = 0
+        already_had = 0
+        targets: list[discord.Member] = []
+        for member in ctx.guild.members:
+            if member.bot:
+                bots_ignored += 1
+                continue
+            if role in member.roles:
+                already_had += 1
+                continue
+            targets.append(member)
+
+        added = 0
+        failed = 0
+        for member in targets:
+            try:
+                await member.add_roles(
+                    role,
+                    reason=f"Bulk roleall by {ctx.author} ({ctx.author.id})",
+                )
+                added += 1
+            except discord.HTTPException as exc:
+                failed += 1
+                logger.warning(
+                    "roleall failed for member %s in guild %s (role %s): %s",
+                    member.id,
+                    ctx.guild.id,
+                    role.id,
+                    exc,
+                )
+            await asyncio.sleep(0.05)
+
+        db = getattr(self.bot, "db", None)
+        if db is not None and getattr(db, "connection", None) is not None:
+            try:
+                await db.log_audit(
+                    ctx.guild.id,
+                    ctx.author.id,
+                    "moderation.roleall",
+                    f"role={role.id} added={added} already_had={already_had} failed={failed} bots_ignored={bots_ignored}",
+                )
+            except Exception as exc:
+                logger.warning("Failed to log roleall audit entry in guild %s: %s", ctx.guild.id, exc)
+
+        summary = (
+            f"**Role:** {role.mention}\n"
+            f"**Added:** `{added}`\n"
+            f"**Already Had Role:** `{already_had}`\n"
+            f"**Failed:** `{failed}`\n"
+            f"**Bots Ignored:** `{bots_ignored}`"
+        )
+        await ctx.send(embed=success_embed("Bulk Role Assignment Complete", summary))
 
     # ------------------------------------------------------------------
     # Case Management
