@@ -890,3 +890,314 @@ def test_load_lavalink_nodes_from_env_diagnostics() -> None:
     assert nodes[0].host == "lavalink-free.cratehost.in"
     assert nodes[0].port == 443
     assert nodes[0].secure is True
+
+
+class _FakePlayable:
+    def __init__(self, title: str, uri: str, length_ms: int = 180_000, author: str = "Artist", artwork: str | None = None) -> None:
+        self.title = title
+        self.uri = uri
+        self.length = length_ms
+        self.author = author
+        self.artwork = artwork
+        self.source = "YouTube"
+
+
+class _FakeQueue:
+    def __init__(self, items: list[_FakePlayable] | None = None) -> None:
+        self._items = list(items or [])
+        self.mode = None
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self._items
+
+    async def put_wait(self, item: _FakePlayable) -> None:
+        self._items.append(item)
+
+    def put_at_front(self, item: _FakePlayable) -> None:
+        self._items.insert(0, item)
+
+    def get(self) -> _FakePlayable:
+        return self._items.pop(0)
+
+    def shuffle(self) -> None:
+        self._items.reverse()
+
+    def clear(self) -> None:
+        self._items.clear()
+
+
+class _FakeLavalinkPlayer:
+    def __init__(self, guild: MagicMock) -> None:
+        self.guild = guild
+        self.channel = MagicMock(id=999)
+        self.playing = False
+        self.paused = False
+        self.position = 15_000
+        self.current: _FakePlayable | None = None
+        self.queue = _FakeQueue()
+        self.autoplay = None
+        self.play_calls: list[tuple[_FakePlayable, dict]] = []
+        self.skip_calls: list[dict] = []
+        self.stop_count = 0
+
+    async def play(self, track: _FakePlayable, **kwargs) -> None:
+        self.current = track
+        self.playing = True
+        self.paused = False
+        self.play_calls.append((track, kwargs))
+
+    async def pause(self, value: bool = True) -> None:
+        self.paused = value
+        self.playing = not value
+
+    async def skip(self, *, force: bool = False) -> None:
+        self.skip_calls.append({"force": force})
+
+    async def stop(self) -> None:
+        self.stop_count += 1
+        self.playing = False
+        self.paused = False
+        self.current = None
+
+
+def _make_inter(guild: MagicMock) -> MagicMock:
+    inter = MagicMock(spec=discord.Interaction, guild=guild)
+    inter.user = MagicMock(spec=discord.Member, id=42)
+    inter.user.voice = MagicMock(channel=guild.voice_client.channel if guild.voice_client else None)
+    inter.response = MagicMock(send_message=AsyncMock(), edit_message=AsyncMock())
+    return inter
+
+
+@pytest.mark.asyncio
+async def test_pr8_autoplay_on_and_off_uses_disabled_mode() -> None:
+    import wavelink
+    from tsukina.cogs.music.cog import Music, MusicPlayerView
+
+    cog = Music(MagicMock())
+    guild = MagicMock(spec=discord.Guild, id=1)
+    player = _FakeLavalinkPlayer(guild)
+    player.current = _FakePlayable("Song A", "https://example.com/a")
+    player.playing = True
+    guild.voice_client = player
+
+    view = MusicPlayerView(cog, guild_id=1)
+    view.message = MagicMock(edit=AsyncMock())
+    cog._player_messages[1] = view.message
+
+    # Turn Auto ON
+    await view.auto_btn.callback(_make_inter(guild))
+    assert cog.service.get_state(1).autoplay is True
+    assert player.autoplay == wavelink.AutoPlayMode.enabled
+
+    # Turn Auto OFF while playing -> MUST be disabled (NOT partial!)
+    await view.auto_btn.callback(_make_inter(guild))
+    assert cog.service.get_state(1).autoplay is False
+    assert player.autoplay == wavelink.AutoPlayMode.disabled
+
+    # Manual queue advancement still works with autoplay OFF
+    nxt = _FakePlayable("Song B", "https://example.com/b")
+    await player.queue.put_wait(nxt)
+    payload = MagicMock(player=player, track=player.current, reason="finished")
+    await cog.on_wavelink_track_end(payload)
+    assert player.current == nxt
+    assert len(player.play_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_pr8_previous_track_sequence_and_empty_history_ytdlp() -> None:
+    from tsukina.cogs.music.cog import Music, MusicPlayerView
+
+    cog = Music(MagicMock())
+    t_a = Track("Song A", "https://s/a", "https://w/a", 120, 1)
+    t_b = Track("Song B", "https://s/b", "https://w/b", 120, 1)
+    t_c = Track("Song C", "https://s/c", "https://w/c", 120, 1)
+    await cog.service.enqueue(1, t_a)
+    await cog.service.enqueue(1, t_b)
+    await cog.service.enqueue(1, t_c)
+
+    # Empty history before anything finishes
+    assert await cog.service.play_previous(1) is None
+
+    # Play A -> B -> C
+    assert await cog.service.pop_next(1) == t_a
+    assert await cog.service.pop_next(1) == t_b
+    assert await cog.service.pop_next(1) == t_c
+
+    # Previous -> Song B, queue preserves Song C at front
+    prev = await cog.service.play_previous(1)
+    assert prev == t_b
+    assert await cog.service.pop_next(1) == t_b
+    assert list(cog.service.get_state(1).queue)[0] == t_c
+
+    # Repeated Previous -> Song A, queue preserves [Song B, Song C]
+    prev2 = await cog.service.play_previous(1)
+    assert prev2 == t_a
+    assert await cog.service.pop_next(1) == t_a
+    assert [t.title for t in cog.service.get_state(1).queue] == ["Song B", "Song C"]
+
+    # Extra Previous with empty history -> graceful message via button
+    vc = MagicMock(spec=discord.VoiceClient, channel=MagicMock(id=999))
+    vc.is_playing = lambda: True
+    vc.is_paused = lambda: False
+    guild = MagicMock(spec=discord.Guild, id=1, voice_client=vc)
+    view = MusicPlayerView(cog, guild_id=1)
+    inter = _make_inter(guild)
+    await view.previous_btn.callback(inter)
+    assert "No previous track" in inter.response.send_message.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_pr8_previous_track_sequence_lavalink() -> None:
+    from tsukina.cogs.music.cog import Music, MusicPlayerView
+
+    cog = Music(MagicMock())
+    guild = MagicMock(spec=discord.Guild, id=2)
+    player = _FakeLavalinkPlayer(guild)
+    guild.voice_client = player
+
+    p_a = _FakePlayable("Song A", "https://example.com/a")
+    p_b = _FakePlayable("Song B", "https://example.com/b")
+    p_c = _FakePlayable("Song C", "https://example.com/c")
+
+    # Simulate A -> B completed naturally, C currently playing
+    player.current = p_c
+    player.playing = True
+    cog._record_lavalink_history(2, p_a)
+    cog._record_lavalink_history(2, p_b)
+    # Duplicate consecutive entry must be ignored
+    cog._record_lavalink_history(2, p_b)
+    assert len(cog._get_lavalink_history(2)) == 2
+
+    view = MusicPlayerView(cog, guild_id=2)
+    view.message = MagicMock(edit=AsyncMock())
+    cog._player_messages[2] = view.message
+
+    # Previous -> Song B, Song C preserved at front of queue
+    inter = _make_inter(guild)
+    await view.previous_btn.callback(inter)
+    assert player.current == p_b
+    assert list(player.queue)[0] == p_c
+    assert "Song B" in inter.response.send_message.call_args.args[0]
+
+    # Repeated Previous -> Song A, queue is [Song B, Song C]
+    inter2 = _make_inter(guild)
+    await view.previous_btn.callback(inter2)
+    assert player.current == p_a
+    assert [t.title for t in list(player.queue)] == ["Song B", "Song C"]
+
+
+@pytest.mark.asyncio
+async def test_pr8_skip_normal_repeat_track_repeat_queue_and_paused() -> None:
+    from tsukina.cogs.music.cog import Music, MusicPlayerView
+
+    cog = Music(MagicMock())
+    guild = MagicMock(spec=discord.Guild, id=3)
+    player = _FakeLavalinkPlayer(guild)
+    guild.voice_client = player
+
+    p_a = _FakePlayable("Song A", "https://example.com/a")
+    p_b = _FakePlayable("Song B", "https://example.com/b")
+    player.current = p_a
+    player.playing = True
+    await player.queue.put_wait(p_b)
+
+    view = MusicPlayerView(cog, guild_id=3)
+    view.message = MagicMock(edit=AsyncMock())
+    cog._player_messages[3] = view.message
+
+    # 1. Normal skip passes force=True
+    await view.skip_btn.callback(_make_inter(guild))
+    assert player.skip_calls[-1] == {"force": True}
+
+    # 2. Skip during Repeat Track MUST advance instead of replaying Song A
+    await cog.service.set_loop(3, "track")
+    cog._skip_requested.add(3)
+    await cog.on_wavelink_track_end(MagicMock(player=player, track=p_a, reason="finished"))
+    assert player.current == p_b
+
+    # 3. Skip during Repeat Queue re-queues p_b and advances
+    await cog.service.set_loop(3, "queue")
+    await player.queue.put_wait(p_a)
+    cog._skip_requested.add(3)
+    await cog.on_wavelink_track_end(MagicMock(player=player, track=p_b, reason="finished"))
+    assert player.current == p_a
+    assert p_b in list(player.queue)
+
+    # 4. Skip while paused works
+    player.playing = False
+    player.paused = True
+    await view.skip_btn.callback(_make_inter(guild))
+    assert player.skip_calls[-1] == {"force": True}
+
+    # 5. 'replaced' track_end reason does NOT double-advance
+    before_calls = len(player.play_calls)
+    await cog.on_wavelink_track_end(MagicMock(player=player, track=p_a, reason="replaced"))
+    assert len(player.play_calls) == before_calls
+
+
+@pytest.mark.asyncio
+async def test_pr8_live_updates_deleted_message_stop_and_finite_timeout() -> None:
+    from tsukina.cogs.music.cog import PLAYER_VIEW_TIMEOUT, Music, MusicPlayerView
+
+    cog = Music(MagicMock())
+    guild = MagicMock(spec=discord.Guild, id=4)
+    player = _FakeLavalinkPlayer(guild)
+    guild.voice_client = player
+
+    p_next = _FakePlayable(
+        "Next Hit",
+        "https://example.com/next",
+        length_ms=215_000,
+        author="Tsukina Artist",
+        artwork="https://example.com/art.png",
+    )
+    msg = MagicMock(edit=AsyncMock())
+    cog._player_messages[4] = msg
+
+    # 1. Natural track start refreshes Now Playing without button click
+    await cog.on_wavelink_track_start(MagicMock(player=player, track=p_next))
+    msg.edit.assert_awaited_once()
+    embed = msg.edit.call_args.kwargs["embed"]
+    fresh_view = msg.edit.call_args.kwargs["view"]
+    assert embed.url == "https://example.com/next"
+    assert embed.thumbnail.url == "https://example.com/art.png"
+    assert fresh_view.timeout == PLAYER_VIEW_TIMEOUT
+    assert fresh_view.timeout is not None and fresh_view.timeout > 0
+
+    # 2. Deleted player message handled gracefully without raising
+    resp = MagicMock(status=404, reason="Not Found")
+    msg.edit = AsyncMock(side_effect=discord.NotFound(resp, "Unknown Message"))
+    await cog.on_wavelink_track_start(MagicMock(player=player, track=p_next))
+    assert 4 not in cog._player_messages
+
+    # 3. on_timeout disables controls and rejects future interactions clearly
+    view = MusicPlayerView(cog, guild_id=4, timeout=1.0)
+    view.message = MagicMock(edit=AsyncMock())
+    await view.on_timeout()
+    assert all(c.disabled for c in view.children)
+    expired_inter = _make_inter(guild)
+    assert await view.interaction_check(expired_inter) is False
+    assert expired_inter.response.send_message.call_args.kwargs["embed"].title == "Player Expired"
+
+    # 4. Stop disables all controls & clears state
+    stop_view = MusicPlayerView(cog, guild_id=4)
+    stop_inter = _make_inter(guild)
+    await stop_view.stop_btn.callback(stop_inter)
+    assert all(c.disabled for c in stop_view.children)
+    assert player.stop_count == 1
+    assert cog.service.get_state(4).current is None
+    assert len(cog._get_lavalink_history(4)) == 0
+
+    # 5. Disconnected player rejected clearly
+    guild.voice_client = None
+    disc_view = MusicPlayerView(cog, guild_id=4)
+    disc_inter = _make_inter(guild)
+    assert await disc_view.interaction_check(disc_inter) is False
+    assert disc_inter.response.send_message.call_args.kwargs["embed"].title == "Player Disconnected"

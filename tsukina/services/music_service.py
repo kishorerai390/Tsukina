@@ -60,13 +60,27 @@ class MusicService:
             state.queue.append(track)
             return len(state.queue)
 
-    async def pop_next(self, guild_id: int) -> Track | None:
+    def _same_track(self, a: Track | None, b: Track | None) -> bool:
+        if a is None or b is None:
+            return False
+        if a.webpage_url and b.webpage_url:
+            return a.webpage_url == b.webpage_url and a.title == b.title
+        return a.title == b.title and a.duration == b.duration
+
+    def record_history(self, guild_id: int, track: Track) -> None:
+        state = self.get_state(guild_id)
+        if state.history and self._same_track(state.history[-1], track):
+            return
+        state.history.append(track)
+
+    async def pop_next(self, guild_id: int, *, force_skip: bool = False) -> Track | None:
         state = self.get_state(guild_id)
         async with state.lock:
-            if state.loop_mode == "track" and state.current is not None:
+            if not force_skip and state.loop_mode == "track" and state.current is not None:
                 return state.current
             if state.current is not None:
-                state.history.append(state.current)
+                if not state.history or not self._same_track(state.history[-1], state.current):
+                    state.history.append(state.current)
                 if state.loop_mode == "queue":
                     state.queue.append(state.current)
             if not state.queue:
@@ -137,6 +151,7 @@ class MusicService:
             return
         async with state.lock:
             state.queue.clear()
+            state.history.clear()
             state.current = None
             state.loop_mode = "off"
             state.autoplay = False
