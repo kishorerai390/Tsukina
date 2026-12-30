@@ -771,7 +771,9 @@ class Moderation(commands.Cog):
                 )
                 return
 
-        await ctx.defer()
+        interaction = getattr(ctx, "interaction", None)
+        if interaction is None or not interaction.response.is_done():
+            await ctx.defer()
 
         # Phase 5: Member intent and chunking check
         cache_warning: str | None = None
@@ -849,11 +851,24 @@ class Moderation(commands.Cog):
                             added += 1
                         except discord.HTTPException as retry_exc:
                             retry_code = getattr(retry_exc, "code", None)
+                            retry_status = getattr(retry_exc, "status", None)
+                            if retry_code == 10011 or (retry_status == 404 and retry_code != 10007):
+                                status = "aborted_role_deleted"
+                                abort_reason = "The target role was deleted during execution."
+                                logger.warning("Aborting roleall in guild %s during retry: role %s deleted.", ctx.guild.id, role.id)
+                                break
+                            if retry_code == 50013 or (retry_status == 403 and retry_code != 10007):
+                                status = "aborted_missing_permissions"
+                                abort_reason = "Bot lost Manage Roles permission or role hierarchy changed during execution."
+                                logger.warning("Aborting roleall in guild %s during retry: missing permissions for role %s.", ctx.guild.id, role.id)
+                                break
                             if retry_code == 10007:
                                 departed += 1
-                            else:
-                                failed += 1
-                                logger.warning("roleall retry failed for member %s in guild %s: %s", member.id, ctx.guild.id, retry_exc)
+                                remaining -= 1
+                                logger.info("Skipping departed member %s during roleall retry in guild %s.", member.id, ctx.guild.id)
+                                continue
+                            failed += 1
+                            logger.warning("roleall retry failed for member %s in guild %s: %s", member.id, ctx.guild.id, retry_exc)
                     else:
                         failed += 1
                         logger.warning(

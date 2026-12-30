@@ -302,6 +302,7 @@ def _make_roleall_ctx(
     ctx = MagicMock()
     ctx.guild = guild
     ctx.author = author
+    ctx.interaction = None
     ctx.defer = AsyncMock()
     ctx.send = AsyncMock()
     ctx.channel = MagicMock(send=AsyncMock())
@@ -538,3 +539,119 @@ async def test_roleall_webhook_expiry_db_failure_cancel_chunk_and_cooldown(monke
     assert cm.check_and_trigger("roleall", "guild", 1, rate=1, per=30.0) == 0.0
     with pytest.raises(CommandCooldownError):
         cm.check_and_trigger("roleall", "guild", 1, rate=1, per=30.0)
+
+
+@pytest.mark.asyncio
+async def test_roleall_slash_and_prefix_confirmation_defer_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+    from tsukina.ui.views import ConfirmActionView
+
+    monkeypatch.setattr("tsukina.cogs.moderation.cog.asyncio.sleep", AsyncMock())
+
+    db = MagicMock(connection=object(), log_audit=AsyncMock())
+    bot = MagicMock(db=db, intents=MagicMock(members=True))
+    cog = Moderation(bot)
+
+    admin_role = _make_role_for_roleall(50, position=2, perms=discord.Permissions(manage_roles=True))
+    top_role = _make_role_for_roleall(99, position=10)
+    author = MagicMock(spec=discord.Member, id=100, top_role=top_role)
+    author.guild_permissions = discord.Permissions(manage_roles=True)
+    bot_member = MagicMock(spec=discord.Member, id=200, top_role=top_role)
+    bot_member.guild_permissions = discord.Permissions(manage_roles=True)
+    m_ok = MagicMock(spec=discord.Member, id=12, bot=False, roles=[], add_roles=AsyncMock())
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=100, me=bot_member, chunked=True, members=[m_ok])
+
+    async def _accept(self):
+        self.confirmed = True
+
+    monkeypatch.setattr(ConfirmActionView, "wait", _accept)
+
+    # 1. Slash command: interaction.response.is_done() is True after confirmation -> MUST NOT call ctx.defer()
+    ctx_slash = _make_roleall_ctx(guild, author)
+    ctx_slash.interaction = MagicMock()
+    ctx_slash.interaction.response = MagicMock(is_done=MagicMock(return_value=True))
+    await cog.roleall.callback(cog, ctx_slash, admin_role)
+    ctx_slash.defer.assert_not_awaited()
+    m_ok.add_roles.assert_awaited_once()
+
+    # 2. Prefix command: ctx.interaction is None -> MUST call ctx.defer()
+    m_ok.add_roles.reset_mock()
+    ctx_prefix = _make_roleall_ctx(guild, author)
+    ctx_prefix.interaction = None
+    await cog.roleall.callback(cog, ctx_prefix, admin_role)
+    ctx_prefix.defer.assert_awaited_once()
+    m_ok.add_roles.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_roleall_fatal_errors_during_429_retry_and_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+
+    monkeypatch.setattr("tsukina.cogs.moderation.cog.asyncio.sleep", AsyncMock())
+
+    db = MagicMock(connection=object(), log_audit=AsyncMock())
+    bot = MagicMock(db=db, intents=MagicMock(members=True))
+    cog = Moderation(bot)
+
+    role = _make_role_for_roleall(50, position=2)
+    top_role = _make_role_for_roleall(99, position=10)
+    author = MagicMock(spec=discord.Member, id=100, top_role=top_role)
+    author.guild_permissions = discord.Permissions(manage_roles=True)
+    bot_member = MagicMock(spec=discord.Member, id=200, top_role=top_role)
+    bot_member.guild_permissions = discord.Permissions(manage_roles=True)
+
+    # 1. Fatal 10011 (role deleted) during 429 retry aborts immediately & preserves counts
+    m1 = MagicMock(spec=discord.Member, id=1, bot=False, roles=[], add_roles=AsyncMock())
+    m2 = MagicMock(
+        spec=discord.Member,
+        id=2,
+        bot=False,
+        roles=[],
+        add_roles=AsyncMock(side_effect=[
+            _make_http_exc(429, 0, "rate limited", headers={"Retry-After": "0.1"}),
+            _make_http_exc(404, 10011, "Unknown Role"),
+        ]),
+    )
+    m3 = MagicMock(spec=discord.Member, id=3, bot=False, roles=[], add_roles=AsyncMock())
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=100, me=bot_member, chunked=True, members=[m1, m2, m3])
+
+    ctx1 = _make_roleall_ctx(guild, author)
+    await cog.roleall.callback(cog, ctx1, role)
+    m3.add_roles.assert_not_awaited()
+    desc1 = ctx1.send.call_args.kwargs["embed"].description or ""
+    assert "**Status:** `aborted_role_deleted`" in desc1
+    assert "**Added:** `1`" in desc1
+    assert "**Failed:** `0`" in desc1
+    assert "**Remaining:** `2`" in desc1
+
+    # 2. Fatal 50013 (missing permissions) during 429 retry aborts immediately & preserves counts
+    m1.add_roles = AsyncMock()
+    m2.add_roles = AsyncMock(side_effect=[
+        _make_http_exc(429, 0, "rate limited", headers={"Retry-After": "0.1"}),
+        _make_http_exc(403, 50013, "Missing Permissions"),
+    ])
+    m3.add_roles = AsyncMock()
+    ctx2 = _make_roleall_ctx(guild, author)
+    await cog.roleall.callback(cog, ctx2, role)
+    m3.add_roles.assert_not_awaited()
+    desc2 = ctx2.send.call_args.kwargs["embed"].description or ""
+    assert "**Status:** `aborted_missing_permissions`" in desc2
+    assert "**Added:** `1`" in desc2
+    assert "**Failed:** `0`" in desc2
+    assert "**Remaining:** `2`" in desc2
+
+    # 3. Departed member (10007) during 429 retry continues to next member
+    m1.add_roles = AsyncMock()
+    m2.add_roles = AsyncMock(side_effect=[
+        _make_http_exc(429, 0, "rate limited", headers={"Retry-After": "0.1"}),
+        _make_http_exc(404, 10007, "Unknown Member"),
+    ])
+    m3.add_roles = AsyncMock()
+    ctx3 = _make_roleall_ctx(guild, author)
+    await cog.roleall.callback(cog, ctx3, role)
+    m3.add_roles.assert_awaited_once()
+    desc3 = ctx3.send.call_args.kwargs["embed"].description or ""
+    assert "**Status:** `completed`" in desc3
+    assert "**Added:** `2`" in desc3
+    assert "**Departed:** `1`" in desc3
+    assert "**Remaining:** `0`" in desc3
