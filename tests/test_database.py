@@ -92,18 +92,19 @@ async def test_database_concurrent_reads_and_writes(tmp_path):
 
     async def _read(i: int):
         gid = (i % 5) + 1
-        return await db.fetchone(
+        row = await db.fetchone(
             "SELECT prefix FROM guild_settings WHERE guild_id = ?",
             (gid,),
         )
+        return gid, row
 
     write_tasks = [_write(i) for i in range(40)]
     read_tasks = [_read(i) for i in range(60)]
     results = await asyncio.gather(*write_tasks, *read_tasks)
 
     assert len(results) == 100
-    for row in results[40:]:
-        assert row is not None and row["prefix"].startswith("!")
+    for gid, row in results[40:]:
+        assert row is not None and row["prefix"] == f"!{gid}"
 
     count_row = await db.fetchone("SELECT COUNT(*) AS cnt FROM audit_logs")
     assert count_row is not None and count_row["cnt"] == 40
@@ -135,11 +136,16 @@ async def test_database_same_guild_simultaneous_operations(tmp_path):
         "SELECT COUNT(*) AS cnt FROM guild_settings WHERE guild_id = ?",
         (guild_id,),
     )
+    settings_row = await db.fetchone(
+        "SELECT prefix FROM guild_settings WHERE guild_id = ?",
+        (guild_id,),
+    )
     audit_count = await db.fetchone(
         "SELECT COUNT(*) AS cnt FROM audit_logs WHERE guild_id = ?",
         (guild_id,),
     )
     assert settings_count is not None and settings_count["cnt"] == 1
+    assert settings_row is not None and settings_row["prefix"] in {f"p{i}" for i in range(25)}
     assert audit_count is not None and audit_count["cnt"] == 25
 
     await db.close()
@@ -147,25 +153,43 @@ async def test_database_same_guild_simultaneous_operations(tmp_path):
 
 @pytest.mark.asyncio
 async def test_database_transaction_atomicity_and_rollback(tmp_path):
+    import sqlite3
+
     db = Database(tmp_path / "tx_rollback.db")
     await db.connect()
     await db.initialize()
 
     assert db.connection is not None
-    # Explicit transaction fails mid-way and rolls back completely
-    with pytest.raises(RuntimeError, match="simulated failure"):
+    # Seed a guild row so the second statement triggers a real IntegrityError
+    await db.execute(
+        "INSERT INTO guild_settings (guild_id, prefix) VALUES (?, ?)",
+        (1, "!"),
+    )
+
+    # Multi-statement transaction: first statement succeeds, second fails.
+    # Rollback MUST occur inside the same lock hold before releasing db._lock.
+    with pytest.raises(sqlite3.IntegrityError):
         async with db._lock:
-            await db.connection.execute(
-                "INSERT INTO audit_logs (guild_id, actor_id, action, details) VALUES (?, ?, ?, ?)",
-                (1, 10, "tx_step_1", "should_rollback"),
-            )
-            raise RuntimeError("simulated failure")
+            try:
+                await db.connection.execute(
+                    "INSERT INTO audit_logs (guild_id, actor_id, action, details) VALUES (?, ?, ?, ?)",
+                    (1, 10, "tx_step_1", "should_rollback"),
+                )
+                await db.connection.execute(
+                    "INSERT INTO guild_settings (guild_id, prefix) VALUES (?, ?)",
+                    (1, "?"),
+                )
+                await db.connection.commit()
+            except Exception:
+                await db.connection.rollback()
+                raise
 
-    # Immediately roll back (proper pattern) so subsequent commits cannot leak partial state
-    async with db._lock:
-        await db.connection.rollback()
+    # Lock must be released and neither partial nor failed change may persist
+    assert not db._lock.locked()
+    settings_row = await db.fetchone("SELECT prefix FROM guild_settings WHERE guild_id = ?", (1,))
+    assert settings_row is not None and settings_row["prefix"] == "!"
 
-    # Subsequent unrelated commit must succeed cleanly without committing rolled-back row
+    # Subsequent valid transaction must succeed cleanly without leaking partial state
     await db.log_audit(1, 20, "tx_after_rollback", "should_persist")
 
     rows = await db.fetchall("SELECT action FROM audit_logs ORDER BY id ASC")
