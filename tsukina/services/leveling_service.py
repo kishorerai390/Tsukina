@@ -268,20 +268,29 @@ class LevelingService:
         )
 
     async def get_rank(self, guild_id: int, user_id: int) -> MemberRank:
+        # Keep rank and XP in one SQLite round trip; the correlated count uses
+        # the guild/XP leaderboard index and avoids reacquiring the DB lock.
         row = await self.db.fetchone(
-            "SELECT xp, level FROM member_xp WHERE guild_id = ? AND user_id = ?",
+            """
+            SELECT member.xp, member.level,
+                   (SELECT COUNT(*) + 1
+                    FROM member_xp AS higher
+                    WHERE higher.guild_id = member.guild_id
+                      AND higher.xp > member.xp) AS pos
+            FROM member_xp AS member
+            WHERE member.guild_id = ? AND member.user_id = ?
+            """,
             (guild_id, user_id),
         )
         if row is None:
             return MemberRank(guild_id=guild_id, user_id=user_id, xp=0, level=0, rank=0)
-        xp = int(row["xp"])
-        level = int(row["level"])
-        pos_row = await self.db.fetchone(
-            "SELECT COUNT(*) + 1 AS pos FROM member_xp WHERE guild_id = ? AND xp > ?",
-            (guild_id, xp),
+        return MemberRank(
+            guild_id=guild_id,
+            user_id=user_id,
+            xp=int(row["xp"]),
+            level=int(row["level"]),
+            rank=int(row["pos"]),
         )
-        pos = int(pos_row["pos"]) if pos_row else 1
-        return MemberRank(guild_id=guild_id, user_id=user_id, xp=xp, level=level, rank=pos)
 
     async def get_leaderboard(self, guild_id: int, *, limit: int = 10) -> list[MemberRank]:
         rows = await self.db.fetchall(
