@@ -111,24 +111,44 @@ class LevelingService:
         self._max_cache_entries = max(1, max_cache_entries)
         self._now_fn = now_fn
         self._recent_messages: OrderedDict[tuple[int, int], deque[str]] = OrderedDict()
+        # Guild settings are read on every eligible message; keep a short-lived,
+        # bounded cache so message listeners do not serialize SQLite reads.
+        self._config_cache: OrderedDict[int, tuple[float, LevelingConfig]] = OrderedDict()
+        self._config_cache_ttl = 5.0
 
     async def get_config(self, guild_id: int) -> LevelingConfig:
+        now = time.monotonic()
+        cached = self._config_cache.get(guild_id)
+        if cached is not None:
+            cached_at, config = cached
+            if now - cached_at < self._config_cache_ttl:
+                self._config_cache.move_to_end(guild_id)
+                return config
+            self._config_cache.pop(guild_id, None)
+
         row = await self.db.fetchone(
             "SELECT * FROM leveling_configs WHERE guild_id = ?",
             (guild_id,),
         )
         if row is None:
-            return LevelingConfig(guild_id=guild_id)
-        return LevelingConfig(
-            guild_id=int(row["guild_id"]),
-            enabled=bool(row["enabled"]),
-            min_xp=int(row["min_xp"]),
-            max_xp=int(row["max_xp"]),
-            cooldown_seconds=int(row["cooldown_seconds"]),
-            announcement_channel_id=row["announcement_channel_id"],
-            announcement_template=str(row["announcement_template"]),
-            ignored_channels=_parse_ids(str(row["ignored_channels"])),
-        )
+            config = LevelingConfig(guild_id=guild_id)
+        else:
+            config = LevelingConfig(
+                guild_id=int(row["guild_id"]),
+                enabled=bool(row["enabled"]),
+                min_xp=int(row["min_xp"]),
+                max_xp=int(row["max_xp"]),
+                cooldown_seconds=int(row["cooldown_seconds"]),
+                announcement_channel_id=row["announcement_channel_id"],
+                announcement_template=str(row["announcement_template"]),
+                ignored_channels=_parse_ids(str(row["ignored_channels"])),
+            )
+
+        self._config_cache[guild_id] = (time.monotonic(), config)
+        self._config_cache.move_to_end(guild_id)
+        while len(self._config_cache) > self._max_cache_entries:
+            self._config_cache.popitem(last=False)
+        return config
 
     async def update_config(self, guild_id: int, **fields: Any) -> LevelingConfig:
         if not fields:
@@ -158,6 +178,7 @@ class LevelingService:
             """,
             (guild_id, *vals),
         )
+        self._config_cache.pop(guild_id, None)
         return await self.get_config(guild_id)
 
     async def award_xp(
@@ -166,9 +187,12 @@ class LevelingService:
         user_id: int,
         *,
         content: str = "",
+        config: LevelingConfig | None = None,
     ) -> AwardResult:
         """Atomically award XP if enabled, not duplicate-content spam, and not on cooldown."""
-        cfg = await self.get_config(guild_id)
+        cfg = config if config is not None else await self.get_config(guild_id)
+        if cfg.guild_id != guild_id:
+            raise ValueError("Leveling config guild_id does not match the award guild_id.")
         if not cfg.enabled or self.db.connection is None:
             return AwardResult(awarded=False)
 
