@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections import OrderedDict
 
 import discord
 from discord.ext import commands
@@ -63,27 +65,51 @@ class Automod(commands.Cog):
         self.punishments = PunishmentService(self.db, self.mod_service)
         self.spam = SpamDetector()
         self.repeat = RepeatDetector()
+        # Message listeners consult guild config for every message. A short-lived,
+        # bounded cache avoids serializing SQLite reads on busy servers.
+        self._config_cache: OrderedDict[int, tuple[float, AutomodConfig]] = OrderedDict()
+        self._config_cache_ttl = 5.0
+        self._config_cache_max_entries = 4096
+
+    def _invalidate_config(self, guild_id: int) -> None:
+        self._config_cache.pop(guild_id, None)
 
     async def get_config(self, guild_id: int) -> AutomodConfig:
+        now = time.monotonic()
+        cached = self._config_cache.get(guild_id)
+        if cached is not None:
+            cached_at, config = cached
+            if now - cached_at < self._config_cache_ttl:
+                self._config_cache.move_to_end(guild_id)
+                return config
+            self._config_cache.pop(guild_id, None)
+
         row = await self.db.fetchone(
             "SELECT * FROM automod_configs WHERE guild_id = ?",
             (guild_id,),
         )
         if row is None:
-            return AutomodConfig(guild_id=guild_id)
-        return AutomodConfig(
-            guild_id=int(row["guild_id"]),
-            enabled=bool(row["enabled"]),
-            spam_threshold=int(row["spam_threshold"]),
-            spam_window_seconds=int(row["spam_window_seconds"]),
-            repeat_threshold=int(row["repeat_threshold"]),
-            caps_ratio=float(row["caps_ratio"]),
-            caps_min_length=int(row["caps_min_length"]),
-            mentions_threshold=int(row["mentions_threshold"]),
-            warning_threshold=int(row["warning_threshold"]),
-            exempt_roles=_parse_id_list(str(row["exempt_roles"])),
-            exempt_channels=_parse_id_list(str(row["exempt_channels"])),
-        )
+            config = AutomodConfig(guild_id=guild_id)
+        else:
+            config = AutomodConfig(
+                guild_id=int(row["guild_id"]),
+                enabled=bool(row["enabled"]),
+                spam_threshold=int(row["spam_threshold"]),
+                spam_window_seconds=int(row["spam_window_seconds"]),
+                repeat_threshold=int(row["repeat_threshold"]),
+                caps_ratio=float(row["caps_ratio"]),
+                caps_min_length=int(row["caps_min_length"]),
+                mentions_threshold=int(row["mentions_threshold"]),
+                warning_threshold=int(row["warning_threshold"]),
+                exempt_roles=_parse_id_list(str(row["exempt_roles"])),
+                exempt_channels=_parse_id_list(str(row["exempt_channels"])),
+            )
+
+        self._config_cache[guild_id] = (time.monotonic(), config)
+        self._config_cache.move_to_end(guild_id)
+        while len(self._config_cache) > self._config_cache_max_entries:
+            self._config_cache.popitem(last=False)
+        return config
 
     async def set_enabled(self, guild_id: int, enabled: bool) -> None:
         await self.db.execute(
@@ -96,6 +122,7 @@ class Automod(commands.Cog):
             """,
             (guild_id, 1 if enabled else 0),
         )
+        self._invalidate_config(guild_id)
 
     async def update_threshold(self, guild_id: int, key: str, value: float | int) -> None:
         if key not in _THRESHOLD_BOUNDS:
@@ -115,6 +142,7 @@ class Automod(commands.Cog):
             """,
             (guild_id, cast_val),
         )
+        self._invalidate_config(guild_id)
 
     async def toggle_exempt_role(self, guild_id: int, role_id: int) -> tuple[bool, tuple[int, ...]]:
         """Add or remove an exempt role ID for a guild; returns (added, updated_tuple)."""
@@ -137,6 +165,7 @@ class Automod(commands.Cog):
             """,
             (guild_id, serialized),
         )
+        self._invalidate_config(guild_id)
         return added, tuple(roles)
 
     async def toggle_exempt_channel(self, guild_id: int, channel_id: int) -> tuple[bool, tuple[int, ...]]:
@@ -160,6 +189,7 @@ class Automod(commands.Cog):
             """,
             (guild_id, serialized),
         )
+        self._invalidate_config(guild_id)
         return added, tuple(channels)
 
     async def _is_exempt(self, message: discord.Message, cfg: AutomodConfig) -> bool:
