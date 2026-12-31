@@ -219,9 +219,25 @@ class Automod(commands.Cog):
         if CapsDetector.check(message.content, ratio=cfg.caps_ratio, min_length=cfg.caps_min_length):
             triggered.append(("caps", "Excessive capital letters."))
 
-        mention_count = len(message.mentions) + len(message.role_mentions)
+        mention_count = MentionDetector.count_mentions(
+            message.content,
+            len(message.mentions),
+            len(message.role_mentions),
+        )
         if MentionDetector.check(mention_count, threshold=cfg.mentions_threshold):
             triggered.append(("mentions", f"Excessive mentions ({mention_count})."))
+
+        if triggered:
+            try:
+                await message.delete()
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "Automod could not delete offending message (guild=%s channel=%s msg=%s): %s",
+                    message.guild.id,
+                    message.channel.id,
+                    message.id,
+                    exc,
+                )
 
         enforced: list[str] = []
         for violation, reason in triggered:

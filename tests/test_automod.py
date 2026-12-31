@@ -199,3 +199,105 @@ async def test_edited_message_does_not_double_count_spam_and_exemptions(tmp_path
 
     await db.close()
     await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_single_user_mentions_and_delete(tmp_path: Path) -> None:
+    from tsukina.cogs.automod.cog import Automod
+    from tsukina.cogs.automod.detectors import MentionDetector
+
+    # Pure detector check: repeated <@123>, <@!123>, <@&456>
+    assert MentionDetector.count_mentions("hi <@123> <@123> <@!123> <@123> <@123>", unique_user_mentions=1, unique_role_mentions=0) == 5
+    assert MentionDetector.count_mentions("ping <@&456> <@&456> <@&456> <@&456> <@&456> <@&456>", unique_user_mentions=0, unique_role_mentions=1) == 6
+    assert MentionDetector.count_mentions("hi <@123> <@123>", unique_user_mentions=1, unique_role_mentions=0) == 2
+
+    db = Database(tmp_path / "automod_mentions.db")
+    await db.connect()
+    await db.initialize()
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.is_owner = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    bot.db = db  # type: ignore[attr-defined]
+    cog = Automod(bot)
+    await db.execute(
+        "INSERT INTO automod_configs (guild_id, enabled, mentions_threshold) VALUES (1, 1, 5)"
+    )
+    await db.execute(
+        "INSERT INTO punishment_configs (guild_id, violation_type, punishment_type, duration_seconds, trigger_count, updated_by) "
+        "VALUES (1, 'mentions', 'timeout', 600, 1, 999)"
+    )
+
+    def _role(pos: int) -> MagicMock:
+        r = MagicMock(position=pos)
+        r.__gt__ = lambda self, other: self.position > other.position
+        r.__ge__ = lambda self, other: self.position >= other.position
+        r.__lt__ = lambda self, other: self.position < other.position
+        r.__le__ = lambda self, other: self.position <= other.position
+        return r
+
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=999)
+    bot_member = MagicMock(spec=discord.Member, id=2, top_role=_role(10))
+    bot_member.guild_permissions = discord.Permissions(moderate_members=True, manage_messages=True)
+    guild.me = bot_member
+
+    member = MagicMock(spec=discord.Member, id=50, bot=False, roles=[], top_role=_role(1))
+    member.guild_permissions = discord.Permissions.none()
+    member.timeout = AsyncMock()
+    member.send = AsyncMock()
+
+    channel = MagicMock(spec=discord.TextChannel, id=200)
+    channel.send = AsyncMock()
+
+    # 1. Below threshold (3 mentions) -> NOT triggered, NOT deleted
+    ok_msg = MagicMock(
+        spec=discord.Message,
+        id=400,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="hi <@111> <@111> <@111>",
+        mentions=[MagicMock(id=111)],
+        role_mentions=[],
+        delete=AsyncMock(),
+    )
+    assert await cog.process_message(ok_msg) == []
+    ok_msg.delete.assert_not_awaited()
+
+    # 2. Repeated same-user mention spam (10x @Leon, unique len == 1) -> triggered & deleted
+    spam_msg = MagicMock(
+        spec=discord.Message,
+        id=401,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="Echa bro <@111> " * 10,
+        mentions=[MagicMock(id=111)],
+        role_mentions=[],
+        delete=AsyncMock(),
+    )
+    enforced = await cog.process_message(spam_msg)
+    assert "mentions" in enforced
+    spam_msg.delete.assert_awaited_once()
+
+    # 3. Delete failure (HTTPException) must NOT block enforcement
+    resp = MagicMock(status=403, reason="Forbidden")
+    spam_msg_fail_del = MagicMock(
+        spec=discord.Message,
+        id=402,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="ping <@&456> " * 6,
+        mentions=[],
+        role_mentions=[MagicMock(id=456)],
+        delete=AsyncMock(side_effect=discord.HTTPException(resp, "Missing Permissions")),
+    )
+    enforced2 = await cog.process_message(spam_msg_fail_del)
+    assert "mentions" in enforced2
+    spam_msg_fail_del.delete.assert_awaited_once()
+
+    await db.close()
+    await bot.close()

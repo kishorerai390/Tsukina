@@ -130,8 +130,21 @@ class CapsDetector:
         return (upper / len(letters)) >= ratio
 
 
+_MENTION_TOKEN_RE = re.compile(r"<@!?\d+>|<@&\d+>")
+
+
 class MentionDetector:
     """Detects excessive user/role mentions in a single message."""
+
+    @staticmethod
+    def count_mentions(
+        content: str,
+        unique_user_mentions: int = 0,
+        unique_role_mentions: int = 0,
+    ) -> int:
+        raw_count = len(_MENTION_TOKEN_RE.findall(content or ""))
+        unique_count = max(0, unique_user_mentions) + max(0, unique_role_mentions)
+        return max(unique_count, raw_count)
 
     @staticmethod
     def check(mention_count: int, *, threshold: int) -> bool:
