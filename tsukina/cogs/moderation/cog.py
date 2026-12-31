@@ -13,6 +13,7 @@ from tsukina.core.checks import guild_only, require_level
 from tsukina.core.cooldowns import scoped_cooldown
 from tsukina.core.permissions import AccessLevel
 from tsukina.services.moderation_service import (
+    ModerationPermissionError,
     ModerationService,
     normalize_reason,
     validate_bot_permissions,
@@ -411,19 +412,55 @@ class Moderation(commands.Cog):
             getattr(channel, "purge", None)
         )
 
+    @staticmethod
+    def _effective_channel_permissions(
+        channel: object,
+        member: discord.Member,
+    ) -> discord.Permissions:
+        """Return effective permissions for `member` in `channel`, falling back to guild permissions."""
+        perms_for = getattr(channel, "permissions_for", None)
+        if callable(perms_for):
+            resolved = perms_for(member)
+            if isinstance(resolved, discord.Permissions):
+                return resolved
+        return member.guild_permissions
+
     @commands.hybrid_command(name="purge", description="Bulk delete 1 to 100 recent messages in this channel.")
     @guild_only()
     @scoped_cooldown(rate=2, per=5.0, scope="guild")
     async def purge(self, ctx: commands.Context, amount: int) -> None:
         assert ctx.guild is not None and isinstance(ctx.author, discord.Member)
-        validate_moderator_permissions(ctx.author, "manage_messages")
-        validate_bot_permissions(ctx.guild.me, "manage_messages")
+        is_server_owner = ctx.guild.owner_id == ctx.author.id
+        supports_purge = self._supports_purge(ctx.channel)
+
+        if supports_purge:
+            author_perms = self._effective_channel_permissions(ctx.channel, ctx.author)
+            if not is_server_owner and not author_perms.manage_messages:
+                raise ModerationPermissionError(
+                    "You lack the required Discord permission(s) in this channel: `Manage Messages`."
+                )
+
+            bot_perms = self._effective_channel_permissions(ctx.channel, ctx.guild.me)
+            missing_bot_perms: list[str] = []
+            if not bot_perms.manage_messages:
+                missing_bot_perms.append("Manage Messages")
+            if not bot_perms.read_message_history:
+                missing_bot_perms.append("Read Message History")
+            if missing_bot_perms:
+                formatted = ", ".join(missing_bot_perms)
+                raise ModerationPermissionError(
+                    f"I lack the required Discord permission(s) in this channel: `{formatted}`."
+                )
+        else:
+            if not is_server_owner:
+                validate_moderator_permissions(ctx.author, "manage_messages")
+            validate_bot_permissions(ctx.guild.me, "manage_messages")
 
         if amount < 1 or amount > 100:
             await ctx.send(embed=error_embed("Invalid Amount", "Amount must be between `1` and `100`."))
             return
 
-        if not self._supports_purge(ctx.channel):
+        if not supports_purge:
             await ctx.send(
                 embed=error_embed(
                     "Unsupported Channel",
@@ -432,8 +469,12 @@ class Moderation(commands.Cog):
             )
             return
 
+        interaction = getattr(ctx, "interaction", None)
+        if interaction is not None and not interaction.response.is_done():
+            await ctx.defer()
+
         try:
-            if ctx.interaction is None and ctx.message is not None:
+            if interaction is None and ctx.message is not None:
                 invoke_id = ctx.message.id
                 deleted = await ctx.channel.purge(
                     limit=amount + 1,
