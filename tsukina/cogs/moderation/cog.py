@@ -13,6 +13,7 @@ from tsukina.core.checks import guild_only, require_level
 from tsukina.core.cooldowns import scoped_cooldown
 from tsukina.core.permissions import AccessLevel
 from tsukina.services.moderation_service import (
+    ModerationPermissionError,
     ModerationService,
     normalize_reason,
     validate_bot_permissions,
@@ -397,24 +398,83 @@ class Moderation(commands.Cog):
     # Channel Moderation
     # ------------------------------------------------------------------
 
+    _PURGEABLE_CHANNEL_TYPES = (
+        discord.TextChannel,
+        discord.VoiceChannel,
+        discord.StageChannel,
+        discord.Thread,
+    )
+
+    @staticmethod
+    def _supports_purge(channel: object) -> bool:
+        """Return True if the channel supports guild message history purging."""
+        return isinstance(channel, Moderation._PURGEABLE_CHANNEL_TYPES) and callable(
+            getattr(channel, "purge", None)
+        )
+
+    @staticmethod
+    def _effective_channel_permissions(
+        channel: object,
+        member: discord.Member,
+    ) -> discord.Permissions:
+        """Return effective permissions for `member` in `channel`, falling back to guild permissions."""
+        perms_for = getattr(channel, "permissions_for", None)
+        if callable(perms_for):
+            resolved = perms_for(member)
+            if isinstance(resolved, discord.Permissions):
+                return resolved
+        return member.guild_permissions
+
     @commands.hybrid_command(name="purge", description="Bulk delete 1 to 100 recent messages in this channel.")
     @guild_only()
     @scoped_cooldown(rate=2, per=5.0, scope="guild")
     async def purge(self, ctx: commands.Context, amount: int) -> None:
         assert ctx.guild is not None and isinstance(ctx.author, discord.Member)
-        validate_moderator_permissions(ctx.author, "manage_messages")
-        validate_bot_permissions(ctx.guild.me, "manage_messages")
+        is_server_owner = ctx.guild.owner_id == ctx.author.id
+        supports_purge = self._supports_purge(ctx.channel)
+
+        if supports_purge:
+            author_perms = self._effective_channel_permissions(ctx.channel, ctx.author)
+            if not is_server_owner and not author_perms.manage_messages:
+                raise ModerationPermissionError(
+                    "You lack the required Discord permission(s) in this channel: `Manage Messages`."
+                )
+
+            bot_perms = self._effective_channel_permissions(ctx.channel, ctx.guild.me)
+            missing_bot_perms: list[str] = []
+            if not bot_perms.manage_messages:
+                missing_bot_perms.append("Manage Messages")
+            if not bot_perms.read_message_history:
+                missing_bot_perms.append("Read Message History")
+            if missing_bot_perms:
+                formatted = ", ".join(missing_bot_perms)
+                raise ModerationPermissionError(
+                    f"I lack the required Discord permission(s) in this channel: `{formatted}`."
+                )
+        else:
+            if not is_server_owner:
+                validate_moderator_permissions(ctx.author, "manage_messages")
+            validate_bot_permissions(ctx.guild.me, "manage_messages")
 
         if amount < 1 or amount > 100:
             await ctx.send(embed=error_embed("Invalid Amount", "Amount must be between `1` and `100`."))
             return
 
-        if not isinstance(ctx.channel, discord.TextChannel):
-            await ctx.send(embed=error_embed("Unsupported Channel", "Purge only works in text channels."))
+        if not supports_purge:
+            await ctx.send(
+                embed=error_embed(
+                    "Unsupported Channel",
+                    "Purge only works in text channels, threads, and voice/stage channel text chats.",
+                )
+            )
             return
 
+        interaction = getattr(ctx, "interaction", None)
+        if interaction is not None and not interaction.response.is_done():
+            await ctx.defer()
+
         try:
-            if ctx.interaction is None and ctx.message is not None:
+            if interaction is None and ctx.message is not None:
                 invoke_id = ctx.message.id
                 deleted = await ctx.channel.purge(
                     limit=amount + 1,
@@ -426,21 +486,39 @@ class Moderation(commands.Cog):
                     pass
             else:
                 deleted = await ctx.channel.purge(limit=amount)
+        except discord.Forbidden:
+            await ctx.send(
+                embed=error_embed(
+                    "Missing Permissions",
+                    "I don't have permission to read history or delete messages in this channel.",
+                )
+            )
+            return
         except discord.HTTPException as exc:
-            await ctx.send(embed=error_embed("Purge Failed", f"Discord API error: {exc}"))
+            if exc.code == 50034:
+                await ctx.send(
+                    embed=error_embed(
+                        "Messages Too Old",
+                        "Discord only allows bulk deleting messages under 14 days old.",
+                    )
+                )
+            else:
+                await ctx.send(embed=error_embed("Purge Failed", f"Discord API error: {exc}"))
             return
 
+        channel_name = getattr(ctx.channel, "name", str(ctx.channel.id))
+        channel_mention = getattr(ctx.channel, "mention", f"<#{ctx.channel.id}>")
         case_id = await self._record_case_safe(
             ctx,
             target_id=ctx.channel.id,
             action="purge",
-            reason=f"Purged {len(deleted)} message(s) in #{ctx.channel.name}",
+            reason=f"Purged {len(deleted)} message(s) in #{channel_name}",
         )
         case_text = f"Case #{case_id}" if case_id is not None else "Case logging failed"
         await ctx.send(
             embed=success_embed(
                 "Messages Purged",
-                f"Deleted **{len(deleted)}** message(s) in {ctx.channel.mention}.\n**Record:** {case_text}",
+                f"Deleted **{len(deleted)}** message(s) in {channel_mention}.\n**Record:** {case_text}",
             ),
             delete_after=5.0,
         )

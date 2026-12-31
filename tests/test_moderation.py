@@ -173,7 +173,11 @@ async def test_prefix_vs_slash_purge_semantics(tmp_path: Path) -> None:
 
     guild = MagicMock(spec=discord.Guild)
     guild.id = 1
-    guild.me = _member(1, role_pos=10, perms=discord.Permissions(manage_messages=True))
+    guild.me = _member(
+        1,
+        role_pos=10,
+        perms=discord.Permissions(manage_messages=True, read_message_history=True),
+    )
 
     channel = MagicMock(spec=discord.TextChannel)
     channel.id = 55
@@ -655,3 +659,317 @@ async def test_roleall_fatal_errors_during_429_retry_and_counts(monkeypatch: pyt
     assert "**Added:** `2`" in desc3
     assert "**Departed:** `1`" in desc3
     assert "**Remaining:** `0`" in desc3
+
+
+def _make_purge_ctx(
+    channel: MagicMock,
+    *,
+    author_perms: discord.Permissions | None = None,
+    bot_perms: discord.Permissions | None = None,
+    author_id: int = 10,
+    owner_id: int = 999,
+    is_slash: bool = True,
+    response_done: bool = False,
+) -> MagicMock:
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=owner_id)
+    default_bot_perms = discord.Permissions(manage_messages=True, read_message_history=True)
+    guild.me = _member(2, role_pos=10, perms=bot_perms if bot_perms is not None else default_bot_perms)
+    author = _member(author_id, role_pos=5, perms=author_perms if author_perms is not None else discord.Permissions(manage_messages=True))
+    ctx = MagicMock(spec=commands.Context)
+    ctx.guild = guild
+    ctx.author = author
+    ctx.channel = channel
+    ctx.send = AsyncMock()
+    ctx.defer = AsyncMock()
+    if is_slash:
+        ctx.interaction = MagicMock()
+        ctx.interaction.response.is_done = MagicMock(return_value=response_done)
+        ctx.message = None
+    else:
+        ctx.interaction = None
+        msg = MagicMock(spec=discord.Message, id=999, delete=AsyncMock())
+        ctx.message = msg
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "channel_spec,channel_name",
+    [
+        (discord.TextChannel, "general"),
+        (discord.VoiceChannel, "Fun Voice"),
+        (discord.StageChannel, "Stage Chat"),
+        (discord.Thread, "discussion-thread"),
+    ],
+)
+async def test_purge_supported_channel_types(channel_spec: type, channel_name: str) -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+
+    cog = Moderation(MagicMock())
+    cog._record_case_safe = AsyncMock(return_value=42)
+
+    channel = MagicMock(spec=channel_spec, id=12345)
+    channel.name = channel_name
+    channel.mention = f"<#{channel.id}>"
+    channel.purge = AsyncMock(return_value=[MagicMock(), MagicMock(), MagicMock()])
+
+    # Slash invocation
+    slash_ctx = _make_purge_ctx(channel, is_slash=True)
+    await cog.purge.callback(cog, slash_ctx, 3)
+    channel.purge.assert_awaited_once_with(limit=3)
+    embed = slash_ctx.send.call_args.kwargs["embed"]
+    assert embed.title == "Messages Purged"
+    assert "3" in (embed.description or "")
+    assert "Case #42" in (embed.description or "")
+
+    # Prefix invocation
+    channel.purge.reset_mock()
+    prefix_ctx = _make_purge_ctx(channel, is_slash=False)
+    await cog.purge.callback(cog, prefix_ctx, 5)
+    channel.purge.assert_awaited_once()
+    call_kwargs = channel.purge.call_args.kwargs
+    assert call_kwargs["limit"] == 6
+    check_fn = call_kwargs["check"]
+    assert check_fn(MagicMock(id=100)) is True
+    assert check_fn(MagicMock(id=999)) is False
+    prefix_ctx.message.delete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "channel_spec",
+    [discord.CategoryChannel, discord.DMChannel, discord.ForumChannel],
+)
+async def test_purge_rejects_unsupported_channels(channel_spec: type) -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+
+    cog = Moderation(MagicMock())
+    channel = MagicMock(spec=channel_spec, id=555)
+    channel.purge = AsyncMock()
+
+    ctx = _make_purge_ctx(channel)
+    await cog.purge.callback(cog, ctx, 5)
+    channel.purge.assert_not_awaited()
+    embed = ctx.send.call_args.kwargs["embed"]
+    assert embed.title == "Unsupported Channel"
+
+
+@pytest.mark.asyncio
+async def test_purge_permissions_and_amount_validation() -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+
+    cog = Moderation(MagicMock())
+    channel = MagicMock(spec=discord.VoiceChannel, id=777)
+    channel.name = "Fun Voice"
+    channel.mention = "<#777>"
+    channel.purge = AsyncMock()
+
+    # Missing user permission
+    ctx_no_user = _make_purge_ctx(channel, author_perms=discord.Permissions.none())
+    with pytest.raises(ModerationPermissionError):
+        await cog.purge.callback(cog, ctx_no_user, 5)
+    channel.purge.assert_not_awaited()
+
+    # Missing bot permission
+    ctx_no_bot = _make_purge_ctx(channel, bot_perms=discord.Permissions.none())
+    with pytest.raises(ModerationPermissionError):
+        await cog.purge.callback(cog, ctx_no_bot, 5)
+    channel.purge.assert_not_awaited()
+
+    # Invalid amounts
+    for bad_amount in (0, -1, 101):
+        ctx_bad = _make_purge_ctx(channel)
+        await cog.purge.callback(cog, ctx_bad, bad_amount)
+        assert ctx_bad.send.call_args.kwargs["embed"].title == "Invalid Amount"
+    channel.purge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_purge_api_errors_and_14_day_limit() -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+
+    cog = Moderation(MagicMock())
+    channel = MagicMock(spec=discord.VoiceChannel, id=888)
+    channel.name = "Fun Voice"
+    channel.mention = "<#888>"
+
+    # 1. Discord Forbidden (e.g. missing Read Message History or Manage Messages in voice chat)
+    forbidden = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Permissions")
+    channel.purge = AsyncMock(side_effect=forbidden)
+    ctx_forbidden = _make_purge_ctx(channel)
+    await cog.purge.callback(cog, ctx_forbidden, 5)
+    assert ctx_forbidden.send.call_args.kwargs["embed"].title == "Missing Permissions"
+
+    # 2. Messages older than 14 days (HTTP 400 code 50034)
+    old_exc = _make_http_exc(400, 50034, "You can only bulk delete messages that are under 14 days old.")
+    channel.purge = AsyncMock(side_effect=old_exc)
+    ctx_old = _make_purge_ctx(channel)
+    await cog.purge.callback(cog, ctx_old, 5)
+    assert ctx_old.send.call_args.kwargs["embed"].title == "Messages Too Old"
+
+    # 3. Generic HTTPException
+    api_exc = _make_http_exc(500, 0, "Internal Server Error")
+    channel.purge = AsyncMock(side_effect=api_exc)
+    ctx_api = _make_purge_ctx(channel)
+    await cog.purge.callback(cog, ctx_api, 5)
+    assert ctx_api.send.call_args.kwargs["embed"].title == "Purge Failed"
+
+
+@pytest.mark.asyncio
+async def test_purge_channel_level_permission_overwrites_and_owner_exemption() -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+
+    cog = Moderation(MagicMock())
+    cog._record_case_safe = AsyncMock(return_value=99)
+
+    channel = MagicMock(spec=discord.VoiceChannel, id=901)
+    channel.name = "Fun Voice"
+    channel.mention = "<#901>"
+    channel.purge = AsyncMock(return_value=[MagicMock()])
+
+    # 1. Guild-level Manage Messages, but channel overwrite denies Manage Messages for moderator
+    ctx_mod_denied = _make_purge_ctx(
+        channel,
+        author_perms=discord.Permissions(manage_messages=True),
+        bot_perms=discord.Permissions(manage_messages=True, read_message_history=True),
+    )
+    channel.permissions_for = lambda m: (
+        discord.Permissions.none()
+        if m.id == ctx_mod_denied.author.id
+        else discord.Permissions(manage_messages=True, read_message_history=True)
+    )
+    with pytest.raises(ModerationPermissionError, match="Manage Messages"):
+        await cog.purge.callback(cog, ctx_mod_denied, 5)
+    channel.purge.assert_not_awaited()
+
+    # 2. Bot has Manage Messages at guild level, but channel overwrite denies Read Message History
+    ctx_bot_no_history = _make_purge_ctx(
+        channel,
+        author_perms=discord.Permissions(manage_messages=True),
+        bot_perms=discord.Permissions(manage_messages=True, read_message_history=True),
+    )
+    channel.permissions_for = lambda m: (
+        discord.Permissions(manage_messages=True)
+        if m.id == ctx_bot_no_history.guild.me.id
+        else discord.Permissions(manage_messages=True)
+    )
+    with pytest.raises(ModerationPermissionError, match="Read Message History"):
+        await cog.purge.callback(cog, ctx_bot_no_history, 5)
+    channel.purge.assert_not_awaited()
+
+    # 3. Bot missing BOTH Manage Messages and Read Message History in channel
+    ctx_bot_none = _make_purge_ctx(channel)
+    channel.permissions_for = lambda m: (
+        discord.Permissions.none()
+        if m.id == ctx_bot_none.guild.me.id
+        else discord.Permissions(manage_messages=True)
+    )
+    with pytest.raises(ModerationPermissionError, match="Manage Messages, Read Message History"):
+        await cog.purge.callback(cog, ctx_bot_none, 5)
+    channel.purge.assert_not_awaited()
+
+    # 4. Moderator has NO guild-level perm, but channel overwrite GRANTS Manage Messages -> allowed
+    ctx_mod_granted = _make_purge_ctx(channel, author_perms=discord.Permissions.none())
+    channel.permissions_for = lambda m: discord.Permissions(manage_messages=True, read_message_history=True)
+    await cog.purge.callback(cog, ctx_mod_granted, 2)
+    channel.purge.assert_awaited_once_with(limit=2)
+
+    # 5. Server owner exempted even if channel overwrite denies Manage Messages
+    channel.purge.reset_mock()
+    ctx_owner = _make_purge_ctx(channel, author_id=999, owner_id=999, author_perms=discord.Permissions.none())
+    channel.permissions_for = lambda m: (
+        discord.Permissions.none()
+        if m.id == ctx_owner.author.id
+        else discord.Permissions(manage_messages=True, read_message_history=True)
+    )
+    await cog.purge.callback(cog, ctx_owner, 2)
+    channel.purge.assert_awaited_once_with(limit=2)
+
+
+@pytest.mark.asyncio
+async def test_purge_slash_defer_behavior() -> None:
+    from tsukina.cogs.moderation.cog import Moderation
+
+    cog = Moderation(MagicMock())
+    cog._record_case_safe = AsyncMock(return_value=7)
+
+    channel = MagicMock(spec=discord.VoiceChannel, id=902)
+    channel.name = "Fun Voice"
+    channel.mention = "<#902>"
+    channel.permissions_for = lambda m: discord.Permissions(manage_messages=True, read_message_history=True)
+    channel.purge = AsyncMock(return_value=[MagicMock()])
+
+    # Slash command with response not yet done -> defers once before purge
+    ctx_slash = _make_purge_ctx(channel, is_slash=True, response_done=False)
+    await cog.purge.callback(cog, ctx_slash, 2)
+    ctx_slash.defer.assert_awaited_once()
+    channel.purge.assert_awaited_once_with(limit=2)
+
+    # Slash command already responded/deferred -> does not double defer
+    channel.purge.reset_mock()
+    ctx_slash_done = _make_purge_ctx(channel, is_slash=True, response_done=True)
+    await cog.purge.callback(cog, ctx_slash_done, 2)
+    ctx_slash_done.defer.assert_not_awaited()
+    channel.purge.assert_awaited_once_with(limit=2)
+
+    # Prefix command -> never calls interaction defer
+    channel.purge.reset_mock()
+    ctx_prefix = _make_purge_ctx(channel, is_slash=False)
+    await cog.purge.callback(cog, ctx_prefix, 2)
+    ctx_prefix.defer.assert_not_awaited()
+    channel.purge.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_purge_exercises_discord_py_purge_helper_old_message_fallback() -> None:
+    import time
+
+    from tsukina.cogs.moderation.cog import Moderation
+
+    cog = Moderation(MagicMock())
+    cog._record_case_safe = AsyncMock(return_value=11)
+
+    now_ms = int(time.time() * 1000)
+    discord_epoch_ms = 1420070400000
+
+    def _snowflake(age_days: int, offset: int = 0) -> int:
+        ts_ms = now_ms - age_days * 24 * 60 * 60 * 1000
+        return ((ts_ms - discord_epoch_ms) << 22) + offset
+
+    def _msg(msg_id: int) -> MagicMock:
+        m = MagicMock(spec=discord.Message, id=msg_id)
+        m.type = discord.MessageType.default
+        m.delete = AsyncMock()
+        return m
+
+    recent_1 = _msg(_snowflake(1, 1))
+    recent_2 = _msg(_snowflake(1, 2))
+    old_1 = _msg(_snowflake(20, 1))
+
+    async def _fake_history(**kwargs):
+        for item in (recent_1, recent_2, old_1):
+            yield item
+
+    channel = MagicMock(spec=discord.VoiceChannel, id=903)
+    channel.name = "Fun Voice"
+    channel.mention = "<#903>"
+    channel.permissions_for = lambda m: discord.Permissions(manage_messages=True, read_message_history=True)
+    channel.history = _fake_history
+    channel.delete_messages = AsyncMock()
+
+    async def _real_purge(**kwargs):
+        return await discord.abc._purge_helper(channel, **kwargs)
+
+    channel.purge = _real_purge
+
+    ctx = _make_purge_ctx(channel, is_slash=True, response_done=False)
+    await cog.purge.callback(cog, ctx, 3)
+
+    ctx.defer.assert_awaited_once()
+    # Two recent messages (< 14 days) bulk-deleted together
+    channel.delete_messages.assert_awaited_once_with([recent_1, recent_2], reason=None)
+    # Old message (>= 14 days) falls back to single delete
+    old_1.delete.assert_awaited_once()
+    embed = ctx.send.call_args.kwargs["embed"]
+    assert embed.title == "Messages Purged"
+    assert "**3**" in (embed.description or "")
