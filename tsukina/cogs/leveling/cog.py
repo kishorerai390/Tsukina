@@ -58,6 +58,7 @@ class Leveling(commands.Cog):
                 message.guild.id,
                 message.author.id,
                 content=message.content,
+                config=cfg,
             )
         except Exception:
             logger.exception("Failed to award XP (guild=%s user=%s)", message.guild.id, message.author.id)
