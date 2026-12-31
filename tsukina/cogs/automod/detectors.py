@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from collections import OrderedDict, defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 _URL_OR_INVITE_RE = re.compile(
@@ -130,8 +131,65 @@ class CapsDetector:
         return (upper / len(letters)) >= ratio
 
 
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_MENTION_TOKEN_RE = re.compile(r"(\\*)<(?:@!?(\d+)|@&(\d+))>")
+
+
 class MentionDetector:
     """Detects excessive user/role mentions in a single message."""
+
+    @staticmethod
+    def _strip_code(content: str) -> str:
+        """Remove fenced code blocks and inline code spans before mention scanning."""
+        cleaned = _FENCED_CODE_RE.sub(" ", content)
+        return _INLINE_CODE_RE.sub(" ", cleaned)
+
+    @staticmethod
+    def count_mentions(
+        content: str | None,
+        unique_user_mentions: int = 0,
+        unique_role_mentions: int = 0,
+        *,
+        user_mention_ids: Iterable[int] | None = None,
+        role_mention_ids: Iterable[int] | None = None,
+    ) -> int:
+        allowed_users = set(user_mention_ids) if user_mention_ids is not None else None
+        allowed_roles = set(role_mention_ids) if role_mention_ids is not None else None
+
+        raw_user_count = 0
+        raw_role_count = 0
+        seen_users: set[int] = set()
+        seen_roles: set[int] = set()
+
+        cleaned = MentionDetector._strip_code(content or "")
+        for match in _MENTION_TOKEN_RE.finditer(cleaned):
+            backslashes, user_id_str, role_id_str = match.groups()
+            # Odd number of leading backslashes escapes the mention token in Discord.
+            if len(backslashes) % 2 == 1:
+                continue
+            if user_id_str is not None:
+                uid = int(user_id_str)
+                if allowed_users is None or uid in allowed_users:
+                    raw_user_count += 1
+                    seen_users.add(uid)
+            elif role_id_str is not None:
+                rid = int(role_id_str)
+                if allowed_roles is None or rid in allowed_roles:
+                    raw_role_count += 1
+                    seen_roles.add(rid)
+
+        if allowed_users is not None:
+            user_total = raw_user_count + len(allowed_users - seen_users)
+        else:
+            user_total = max(max(0, unique_user_mentions), raw_user_count)
+
+        if allowed_roles is not None:
+            role_total = raw_role_count + len(allowed_roles - seen_roles)
+        else:
+            role_total = max(max(0, unique_role_mentions), raw_role_count)
+
+        return user_total + role_total
 
     @staticmethod
     def check(mention_count: int, *, threshold: int) -> bool:

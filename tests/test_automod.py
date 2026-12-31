@@ -199,3 +199,323 @@ async def test_edited_message_does_not_double_count_spam_and_exemptions(tmp_path
 
     await db.close()
     await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_single_user_mentions_and_delete(tmp_path: Path) -> None:
+    from tsukina.cogs.automod.cog import Automod
+    from tsukina.cogs.automod.detectors import MentionDetector
+
+    # Pure detector check: repeated <@123>, <@!123>, <@&456>
+    assert MentionDetector.count_mentions("hi <@123> <@123> <@!123> <@123> <@123>", unique_user_mentions=1, unique_role_mentions=0) == 5
+    assert MentionDetector.count_mentions("ping <@&456> <@&456> <@&456> <@&456> <@&456> <@&456>", unique_user_mentions=0, unique_role_mentions=1) == 6
+    assert MentionDetector.count_mentions("hi <@123> <@123>", unique_user_mentions=1, unique_role_mentions=0) == 2
+
+    db = Database(tmp_path / "automod_mentions.db")
+    await db.connect()
+    await db.initialize()
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.is_owner = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    bot.db = db  # type: ignore[attr-defined]
+    cog = Automod(bot)
+    await db.execute(
+        "INSERT INTO automod_configs (guild_id, enabled, mentions_threshold) VALUES (1, 1, 5)"
+    )
+    await db.execute(
+        "INSERT INTO punishment_configs (guild_id, violation_type, punishment_type, duration_seconds, trigger_count, updated_by) "
+        "VALUES (1, 'mentions', 'timeout', 600, 1, 999)"
+    )
+
+    def _role(pos: int) -> MagicMock:
+        r = MagicMock(position=pos)
+        r.__gt__ = lambda self, other: self.position > other.position
+        r.__ge__ = lambda self, other: self.position >= other.position
+        r.__lt__ = lambda self, other: self.position < other.position
+        r.__le__ = lambda self, other: self.position <= other.position
+        return r
+
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=999)
+    bot_member = MagicMock(spec=discord.Member, id=2, top_role=_role(10))
+    bot_member.guild_permissions = discord.Permissions(moderate_members=True, manage_messages=True)
+    guild.me = bot_member
+
+    member = MagicMock(spec=discord.Member, id=50, bot=False, roles=[], top_role=_role(1))
+    member.guild_permissions = discord.Permissions.none()
+    member.timeout = AsyncMock()
+    member.send = AsyncMock()
+
+    channel = MagicMock(spec=discord.TextChannel, id=200)
+    channel.send = AsyncMock()
+
+    # 1. Below threshold (3 mentions) -> NOT triggered, NOT deleted
+    ok_msg = MagicMock(
+        spec=discord.Message,
+        id=400,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="hi <@111> <@111> <@111>",
+        mentions=[MagicMock(id=111)],
+        role_mentions=[],
+        delete=AsyncMock(),
+    )
+    assert await cog.process_message(ok_msg) == []
+    ok_msg.delete.assert_not_awaited()
+
+    # 2. Repeated same-user mention spam (10x @Leon, unique len == 1) -> triggered & deleted
+    spam_msg = MagicMock(
+        spec=discord.Message,
+        id=401,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="Echa bro <@111> " * 10,
+        mentions=[MagicMock(id=111)],
+        role_mentions=[],
+        delete=AsyncMock(),
+    )
+    enforced = await cog.process_message(spam_msg)
+    assert "mentions" in enforced
+    spam_msg.delete.assert_awaited_once()
+
+    # 3. Delete failure (HTTPException) must NOT block enforcement
+    resp = MagicMock(status=403, reason="Forbidden")
+    spam_msg_fail_del = MagicMock(
+        spec=discord.Message,
+        id=402,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="ping <@&456> " * 6,
+        mentions=[],
+        role_mentions=[MagicMock(id=456)],
+        delete=AsyncMock(side_effect=discord.HTTPException(resp, "Missing Permissions")),
+    )
+    enforced2 = await cog.process_message(spam_msg_fail_del)
+    assert "mentions" in enforced2
+    spam_msg_fail_del.delete.assert_awaited_once()
+
+    await db.close()
+    await bot.close()
+
+
+def test_mention_detector_sanitization_and_edge_cases() -> None:
+    from tsukina.cogs.automod.detectors import MentionDetector
+
+    # Fenced code blocks and inline code must be ignored
+    assert (
+        MentionDetector.count_mentions(
+            "```<@123> <@123> <@123> <@123> <@123>```",
+            user_mention_ids=[],
+            role_mention_ids=[],
+        )
+        == 0
+    )
+    assert (
+        MentionDetector.count_mentions(
+            "`<@123>` `<@123>` `<@123>` `<@123>` `<@123>`",
+            user_mention_ids=[],
+            role_mention_ids=[],
+        )
+        == 0
+    )
+    # Odd backslash escapes the mention; even backslash leaves it active
+    assert (
+        MentionDetector.count_mentions(
+            r"\<@123> \<@123> \<@123> \<@123> \<@123>",
+            user_mention_ids=[123],
+            role_mention_ids=[],
+        )
+        == 1  # user_id 123 is in resolved mentions, escaped tokens don't multiply it
+    )
+    assert (
+        MentionDetector.count_mentions(
+            r"\\<@123> \\<@123> \\<@123> \\<@123> \\<@123>",
+            user_mention_ids=[123],
+            role_mention_ids=[],
+        )
+        == 5
+    )
+    # Fabricated IDs not in resolved mention lists must be ignored
+    assert (
+        MentionDetector.count_mentions(
+            "<@999999> " * 6 + "<@&888888> " * 6,
+            user_mention_ids=[],
+            role_mention_ids=[],
+        )
+        == 0
+    )
+    # Concatenated mentions without spaces
+    assert (
+        MentionDetector.count_mentions(
+            "<@111><@!111><@&456><@111><@&456>",
+            user_mention_ids=[111],
+            role_mention_ids=[456],
+        )
+        == 5
+    )
+    # Reply ping (user 222 not in content) + repeated inline mentions (user 111 x4) -> 5
+    assert (
+        MentionDetector.count_mentions(
+            "hi <@111> <@111> <@111> <@111>",
+            user_mention_ids=[222, 111],
+            role_mention_ids=[],
+        )
+        == 5
+    )
+    # Empty and None content handled safely
+    assert MentionDetector.count_mentions(None, user_mention_ids=[], role_mention_ids=[]) == 0
+    assert MentionDetector.count_mentions("", user_mention_ids=[1, 2], role_mention_ids=[3]) == 3
+    # Pre-existing behavior: @everyone / @here not counted by raw token matcher
+    assert MentionDetector.count_mentions("@everyone @here @everyone @here @everyone", user_mention_ids=[], role_mention_ids=[]) == 0
+
+
+@pytest.mark.asyncio
+async def test_automod_delete_policy_errors_edits_and_exemptions(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from tsukina.cogs.automod.cog import Automod
+
+    db = Database(tmp_path / "automod_review.db")
+    await db.connect()
+    await db.initialize()
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.is_owner = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    bot.db = db  # type: ignore[attr-defined]
+    cog = Automod(bot)
+    await db.execute(
+        "INSERT INTO automod_configs (guild_id, enabled, mentions_threshold, caps_ratio, caps_min_length) "
+        "VALUES (1, 1, 5, 0.7, 10)"
+    )
+
+    def _role(pos: int) -> MagicMock:
+        r = MagicMock(position=pos)
+        r.__gt__ = lambda self, other: self.position > other.position
+        r.__ge__ = lambda self, other: self.position >= other.position
+        r.__lt__ = lambda self, other: self.position < other.position
+        r.__le__ = lambda self, other: self.position <= other.position
+        return r
+
+    guild = MagicMock(spec=discord.Guild, id=1, owner_id=999)
+    bot_member = MagicMock(spec=discord.Member, id=2, top_role=_role(10))
+    bot_member.guild_permissions = discord.Permissions(moderate_members=True, manage_messages=True)
+    guild.me = bot_member
+
+    member = MagicMock(spec=discord.Member, id=50, bot=False, roles=[], top_role=_role(1))
+    member.guild_permissions = discord.Permissions.none()
+    member.timeout = AsyncMock()
+    member.send = AsyncMock()
+
+    channel = MagicMock(spec=discord.TextChannel, id=200)
+    channel.send = AsyncMock()
+
+    # 1. No punishment configured for 'caps' -> triggered, NOT enforced, NOT deleted
+    caps_msg = MagicMock(
+        spec=discord.Message,
+        id=500,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="THIS IS ALL UPPERCASE SPAM MESSAGE",
+        mentions=[],
+        role_mentions=[],
+        delete=AsyncMock(),
+    )
+    assert await cog.process_message(caps_msg) == []
+    caps_msg.delete.assert_not_awaited()
+
+    # Configure punishment for 'mentions' only
+    await db.execute(
+        "INSERT INTO punishment_configs (guild_id, violation_type, punishment_type, duration_seconds, trigger_count, updated_by) "
+        "VALUES (1, 'mentions', 'timeout', 600, 1, 999)"
+    )
+
+    # 2. Mixed user + role mentions hitting threshold (3x <@111> + 2x <@&456> = 5) on is_edit=True
+    edit_msg = MagicMock(
+        spec=discord.Message,
+        id=501,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="<@111> <@111> <@111> <@&456> <@&456>",
+        mentions=[MagicMock(id=111)],
+        role_mentions=[MagicMock(id=456)],
+        delete=AsyncMock(),
+    )
+    enforced_edit = await cog.process_message(edit_msg, is_edit=True)
+    assert "mentions" in enforced_edit
+    edit_msg.delete.assert_awaited_once()
+
+    # 3. discord.NotFound logged at DEBUG level, enforcement still succeeds
+    not_found = discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown Message")
+    msg_nf = MagicMock(
+        spec=discord.Message,
+        id=502,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="<@111> " * 5,
+        mentions=[MagicMock(id=111)],
+        role_mentions=[],
+        delete=AsyncMock(side_effect=not_found),
+    )
+    with caplog.at_level(logging.DEBUG, logger="tsukina.cogs.automod.cog"):
+        enforced_nf = await cog.process_message(msg_nf)
+    assert "mentions" in enforced_nf
+    assert any(r.levelno == logging.DEBUG and "already deleted" in r.message for r in caplog.records)
+
+    # 4. discord.Forbidden logged at WARNING level, enforcement still succeeds
+    caplog.clear()
+    forbidden = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Permissions")
+    msg_fb = MagicMock(
+        spec=discord.Message,
+        id=503,
+        guild=guild,
+        author=member,
+        channel=channel,
+        webhook_id=None,
+        content="<@111> " * 5,
+        mentions=[MagicMock(id=111)],
+        role_mentions=[],
+        delete=AsyncMock(side_effect=forbidden),
+    )
+    with caplog.at_level(logging.DEBUG, logger="tsukina.cogs.automod.cog"):
+        enforced_fb = await cog.process_message(msg_fb)
+    assert "mentions" in enforced_fb
+    assert any(r.levelno == logging.WARNING and "lacks permission" in r.message for r in caplog.records)
+
+    # 5. Moderator, server owner, and bot owner exemptions remain intact for repeated mentions
+    mod_member = MagicMock(spec=discord.Member, id=60, bot=False, roles=[], top_role=_role(5))
+    mod_member.guild_permissions = discord.Permissions(manage_messages=True)
+    owner_member = MagicMock(spec=discord.Member, id=999, bot=False, roles=[], top_role=_role(20))
+    owner_member.guild_permissions = discord.Permissions.none()
+    bot_owner_member = MagicMock(spec=discord.Member, id=777, bot=False, roles=[], top_role=_role(1))
+    bot_owner_member.guild_permissions = discord.Permissions.none()
+
+    for idx, exempt_user in enumerate((mod_member, owner_member, bot_owner_member), start=600):
+        bot.is_owner = AsyncMock(return_value=(exempt_user.id == 777))  # type: ignore[method-assign]
+        em = MagicMock(
+            spec=discord.Message,
+            id=idx,
+            guild=guild,
+            author=exempt_user,
+            channel=channel,
+            webhook_id=None,
+            content="<@111> " * 10,
+            mentions=[MagicMock(id=111)],
+            role_mentions=[],
+            delete=AsyncMock(),
+        )
+        assert await cog.process_message(em) == []
+        em.delete.assert_not_awaited()
+
+    await db.close()
+    await bot.close()

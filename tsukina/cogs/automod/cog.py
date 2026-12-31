@@ -219,7 +219,13 @@ class Automod(commands.Cog):
         if CapsDetector.check(message.content, ratio=cfg.caps_ratio, min_length=cfg.caps_min_length):
             triggered.append(("caps", "Excessive capital letters."))
 
-        mention_count = len(message.mentions) + len(message.role_mentions)
+        mention_count = MentionDetector.count_mentions(
+            message.content,
+            len(message.mentions),
+            len(message.role_mentions),
+            user_mention_ids=[u.id for u in message.mentions],
+            role_mention_ids=[r.id for r in message.role_mentions],
+        )
         if MentionDetector.check(mention_count, threshold=cfg.mentions_threshold):
             triggered.append(("mentions", f"Excessive mentions ({mention_count})."))
 
@@ -255,6 +261,33 @@ class Automod(commands.Cog):
                     message.author.id,
                     violation,
                     res.error,
+                )
+
+        if enforced:
+            try:
+                await message.delete()
+            except discord.NotFound:
+                logger.debug(
+                    "Automod offending message already deleted (guild=%s channel=%s msg=%s)",
+                    message.guild.id,
+                    message.channel.id,
+                    message.id,
+                )
+            except discord.Forbidden as exc:
+                logger.warning(
+                    "Automod lacks permission to delete offending message (guild=%s channel=%s msg=%s): %s",
+                    message.guild.id,
+                    message.channel.id,
+                    message.id,
+                    exc,
+                )
+            except discord.HTTPException as exc:
+                logger.warning(
+                    "Automod could not delete offending message (guild=%s channel=%s msg=%s): %s",
+                    message.guild.id,
+                    message.channel.id,
+                    message.id,
+                    exc,
                 )
 
         # Check warning threshold if warnings exist
