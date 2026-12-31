@@ -50,7 +50,7 @@ async def test_automod_config_cache_and_write_invalidation(tmp_path: Path) -> No
     await cog.toggle_exempt_role(123, 456)
     updated_roles = await cog.get_config(123)
     assert updated_roles.exempt_roles == (456,)
-    assert fetch_count == 5  # toggle reads once, then cache is refreshed after its write
+    assert fetch_count == 4  # toggle uses the cached config, then refreshes after its write
 
     await db.close()
     await bot.close()
