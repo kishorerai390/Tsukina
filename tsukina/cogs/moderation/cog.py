@@ -397,6 +397,20 @@ class Moderation(commands.Cog):
     # Channel Moderation
     # ------------------------------------------------------------------
 
+    _PURGEABLE_CHANNEL_TYPES = (
+        discord.TextChannel,
+        discord.VoiceChannel,
+        discord.StageChannel,
+        discord.Thread,
+    )
+
+    @staticmethod
+    def _supports_purge(channel: object) -> bool:
+        """Return True if the channel supports guild message history purging."""
+        return isinstance(channel, Moderation._PURGEABLE_CHANNEL_TYPES) and callable(
+            getattr(channel, "purge", None)
+        )
+
     @commands.hybrid_command(name="purge", description="Bulk delete 1 to 100 recent messages in this channel.")
     @guild_only()
     @scoped_cooldown(rate=2, per=5.0, scope="guild")
@@ -409,8 +423,13 @@ class Moderation(commands.Cog):
             await ctx.send(embed=error_embed("Invalid Amount", "Amount must be between `1` and `100`."))
             return
 
-        if not isinstance(ctx.channel, discord.TextChannel):
-            await ctx.send(embed=error_embed("Unsupported Channel", "Purge only works in text channels."))
+        if not self._supports_purge(ctx.channel):
+            await ctx.send(
+                embed=error_embed(
+                    "Unsupported Channel",
+                    "Purge only works in text channels, threads, and voice/stage channel text chats.",
+                )
+            )
             return
 
         try:
@@ -426,21 +445,39 @@ class Moderation(commands.Cog):
                     pass
             else:
                 deleted = await ctx.channel.purge(limit=amount)
+        except discord.Forbidden:
+            await ctx.send(
+                embed=error_embed(
+                    "Missing Permissions",
+                    "I don't have permission to read history or delete messages in this channel.",
+                )
+            )
+            return
         except discord.HTTPException as exc:
-            await ctx.send(embed=error_embed("Purge Failed", f"Discord API error: {exc}"))
+            if exc.code == 50034:
+                await ctx.send(
+                    embed=error_embed(
+                        "Messages Too Old",
+                        "Discord only allows bulk deleting messages under 14 days old.",
+                    )
+                )
+            else:
+                await ctx.send(embed=error_embed("Purge Failed", f"Discord API error: {exc}"))
             return
 
+        channel_name = getattr(ctx.channel, "name", str(ctx.channel.id))
+        channel_mention = getattr(ctx.channel, "mention", f"<#{ctx.channel.id}>")
         case_id = await self._record_case_safe(
             ctx,
             target_id=ctx.channel.id,
             action="purge",
-            reason=f"Purged {len(deleted)} message(s) in #{ctx.channel.name}",
+            reason=f"Purged {len(deleted)} message(s) in #{channel_name}",
         )
         case_text = f"Case #{case_id}" if case_id is not None else "Case logging failed"
         await ctx.send(
             embed=success_embed(
                 "Messages Purged",
-                f"Deleted **{len(deleted)}** message(s) in {ctx.channel.mention}.\n**Record:** {case_text}",
+                f"Deleted **{len(deleted)}** message(s) in {channel_mention}.\n**Record:** {case_text}",
             ),
             delete_after=5.0,
         )
