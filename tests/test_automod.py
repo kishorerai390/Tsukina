@@ -186,12 +186,13 @@ async def test_edited_message_does_not_double_count_spam_and_exemptions(tmp_path
     assert "Disallowed link" in warnings[0]["reason"]
 
     # Exempt channel bypass
-    await db.execute("UPDATE automod_configs SET exempt_channels = '200' WHERE guild_id = 1")
+    await cog.toggle_exempt_channel(1, 200)
     msg_exempt = MagicMock(spec=discord.Message, id=301, guild=guild, author=member, channel=channel, webhook_id=None, content="https://bad.example", mentions=[], role_mentions=[])
     assert await cog.process_message(msg_exempt) == []
 
     # Exempt role bypass
-    await db.execute("UPDATE automod_configs SET exempt_channels = '', exempt_roles = '777' WHERE guild_id = 1")
+    await cog.toggle_exempt_channel(1, 200)
+    await cog.toggle_exempt_role(1, 777)
     role = MagicMock(id=777)
     member.roles = [role]
     msg_role_exempt = MagicMock(spec=discord.Message, id=302, guild=guild, author=member, channel=channel, webhook_id=None, content="https://bad.example", mentions=[], role_mentions=[])
