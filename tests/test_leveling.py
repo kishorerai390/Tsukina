@@ -461,3 +461,115 @@ async def test_concurrent_award_xp_burst_no_duplicate_awards(tmp_path: Path) -> 
     assert rank.xp == 25
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_safe_rollback_adjust_xp_and_remove_reward(tmp_path: Path) -> None:
+    import asyncio
+
+    db = Database(tmp_path / "leveling_cancel_rollback.db")
+    await db.connect()
+    await db.initialize()
+    svc = LevelingService(db)
+    await svc.update_config(1, enabled=True, min_xp=15, max_xp=15, cooldown_seconds=0)
+    await svc.add_xp(1, 10, 100)
+    await svc.set_reward(1, 5, 555)
+
+    assert db.connection is not None
+    orig_commit = db.connection.commit
+    orig_rollback = db.connection.rollback
+    rollback_calls = 0
+
+    async def tracking_rollback():
+        nonlocal rollback_calls
+        rollback_calls += 1
+        await orig_rollback()
+
+    db.connection.rollback = tracking_rollback  # type: ignore[method-assign]
+
+    # 1. CancelledError during award_xp rolls back and propagates
+    async def cancel_commit():
+        raise asyncio.CancelledError()
+
+    db.connection.commit = cancel_commit  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await svc.award_xp(1, 10, content="cancelled award")
+    assert rollback_calls == 1
+    assert not db._lock.locked()
+
+    # 2. RuntimeError during add_xp (_adjust_xp_atomic) rolls back and does not persist XP
+    async def fail_commit():
+        raise RuntimeError("db write failed")
+
+    db.connection.commit = fail_commit  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="db write failed"):
+        await svc.add_xp(1, 10, 50)
+    assert rollback_calls == 2
+    assert not db._lock.locked()
+
+    # 3. CancelledError during remove_xp (_adjust_xp_atomic) rolls back and propagates
+    db.connection.commit = cancel_commit  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await svc.remove_xp(1, 10, 40)
+    assert rollback_calls == 3
+    assert not db._lock.locked()
+
+    # 4. RuntimeError during remove_reward rolls back and reward remains intact
+    db.connection.commit = fail_commit  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="db write failed"):
+        await svc.remove_reward(1, 5)
+    assert rollback_calls == 4
+    assert not db._lock.locked()
+
+    # 5. CancelledError during remove_reward rolls back and propagates
+    db.connection.commit = cancel_commit  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await svc.remove_reward(1, 5)
+    assert rollback_calls == 5
+    assert not db._lock.locked()
+
+    # Restore real commit and verify zero partial changes leaked
+    db.connection.commit = orig_commit  # type: ignore[method-assign]
+    db.connection.rollback = orig_rollback  # type: ignore[method-assign]
+    assert (await svc.get_rank(1, 10)).xp == 100
+    assert await svc.list_rewards(1) == [(5, 555)]
+
+    # Subsequent valid operations succeed normally
+    assert await svc.remove_reward(1, 5) is True
+    assert await svc.list_rewards(1) == []
+    updated = await svc.add_xp(1, 10, 50)
+    assert updated.xp == 150
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_multi_user_and_guild_isolation(tmp_path: Path) -> None:
+    import asyncio
+
+    db = Database(tmp_path / "leveling_multi_guild.db")
+    await db.connect()
+    await db.initialize()
+    svc = LevelingService(db, now_fn=lambda: 2000.0)
+
+    guilds = (101, 102, 103)
+    users = (1, 2, 3, 4)
+    for gid in guilds:
+        await svc.update_config(gid, enabled=True, min_xp=10 * (gid - 100), max_xp=10 * (gid - 100), cooldown_seconds=60)
+
+    tasks = [
+        svc.award_xp(gid, uid, content=f"msg-{gid}-{uid}-{attempt}")
+        for gid in guilds
+        for uid in users
+        for attempt in range(5)
+    ]
+    results = await asyncio.gather(*tasks)
+    assert sum(1 for r in results if r.awarded) == len(guilds) * len(users)
+
+    for gid in guilds:
+        expected_xp = 10 * (gid - 100)
+        for uid in users:
+            rank = await svc.get_rank(gid, uid)
+            assert rank.xp == expected_xp
+
+    await db.close()

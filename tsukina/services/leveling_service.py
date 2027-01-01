@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import random
 import time
 from collections import OrderedDict, deque
@@ -11,6 +13,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from tsukina.database import Database
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ANNOUNCEMENT_TEMPLATE = "Congratulations {mention}! You reached **Level {level}**!"
 
@@ -127,12 +131,23 @@ class LevelingService:
         # Guild settings are read on every eligible message; keep a short-lived,
         # bounded cache so message listeners do not serialize SQLite reads.
         self._config_cache: OrderedDict[int, tuple[float, LevelingConfig]] = OrderedDict()
-        self._config_cache_versions: dict[int, int] = {}
+        # Single monotonic epoch prevents stale in-flight reads from repopulating
+        # the cache after an invalidation while keeping memory usage strictly O(1).
+        self._config_cache_version = 0
         self._config_cache_ttl = 5.0
 
     def _invalidate_config_cache(self, guild_id: int) -> None:
-        self._config_cache_versions[guild_id] = self._config_cache_versions.get(guild_id, 0) + 1
+        self._config_cache_version += 1
         self._config_cache.pop(guild_id, None)
+
+    async def _rollback_quietly(self) -> None:
+        """Roll back the shared SQLite connection without masking an active error or cancellation."""
+        if self.db.connection is None:
+            return
+        try:
+            await asyncio.shield(self.db.connection.rollback())
+        except Exception as exc:
+            logger.warning("SQLite rollback failed during cleanup: %s", exc)
 
     async def get_config(self, guild_id: int) -> LevelingConfig:
         now = time.monotonic()
@@ -144,7 +159,7 @@ class LevelingService:
                 return config
             self._config_cache.pop(guild_id, None)
 
-        version_before = self._config_cache_versions.get(guild_id, 0)
+        version_before = self._config_cache_version
         row = await self.db.fetchone(
             "SELECT * FROM leveling_configs WHERE guild_id = ?",
             (guild_id,),
@@ -163,8 +178,8 @@ class LevelingService:
                 ignored_channels=_parse_ids(str(row["ignored_channels"])),
             )
 
-        # Skip populating the cache if update_config() invalidated this guild while in flight.
-        if self._config_cache_versions.get(guild_id, 0) == version_before:
+        # Skip populating the cache if update_config() invalidated while this read was in flight.
+        if self._config_cache_version == version_before:
             self._config_cache[guild_id] = (time.monotonic(), config)
             self._config_cache.move_to_end(guild_id)
             while len(self._config_cache) > self._max_cache_entries:
@@ -272,8 +287,8 @@ class LevelingService:
                     (guild_id, user_id, new_xp, new_level, f"{now:.6f}"),
                 )
                 await self.db.connection.commit()
-            except Exception:
-                await self.db.connection.rollback()
+            except BaseException:
+                await self._rollback_quietly()
                 raise
 
             if norm:
@@ -398,8 +413,8 @@ class LevelingService:
                     (guild_id, user_id, new_xp, new_level),
                 )
                 await self.db.connection.commit()
-            except Exception:
-                await self.db.connection.rollback()
+            except BaseException:
+                await self._rollback_quietly()
                 raise
             updated_rank = await self._fetch_rank_locked(guild_id, user_id)
         return old_level, updated_rank
@@ -468,8 +483,8 @@ class LevelingService:
                 finally:
                     await cur.close()
                 await self.db.connection.commit()
-            except Exception:
-                await self.db.connection.rollback()
+            except BaseException:
+                await self._rollback_quietly()
                 raise
         return deleted
 

@@ -124,3 +124,20 @@ async def test_update_config_rejects_invalid_column(tmp_path: Path) -> None:
         await service.update_config(1, **{"enabled = 1; DROP TABLE member_xp; --": 1})
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_config_cache_version_is_bounded_o1(tmp_path: Path) -> None:
+    db = Database(tmp_path / "leveling_cache_bound.db")
+    await db.connect()
+    await db.initialize()
+    service = LevelingService(db, max_cache_entries=5)
+
+    for gid in range(1, 31):
+        await service.update_config(gid, enabled=True)
+
+    assert isinstance(service._config_cache_version, int)
+    assert service._config_cache_version == 30
+    assert len(service._config_cache) <= 5
+
+    await db.close()
