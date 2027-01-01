@@ -67,3 +67,60 @@ async def test_award_xp_reuses_supplied_config_without_extra_read(tmp_path: Path
     service.get_config.assert_not_awaited()
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_config_cache_rejects_stale_in_flight_read(tmp_path: Path) -> None:
+    import asyncio
+
+    db = Database(tmp_path / "leveling_stale_read.db")
+    await db.connect()
+    await db.initialize()
+    service = LevelingService(db)
+
+    read_started = asyncio.Event()
+    allow_read_finish = asyncio.Event()
+    original_fetchone = db.fetchone
+    intercepted = False
+
+    async def delayed_fetchone(query: str, parameters=()):
+        nonlocal intercepted
+        if not intercepted and "FROM leveling_configs" in query:
+            intercepted = True
+            row = await original_fetchone(query, parameters)
+            read_started.set()
+            await allow_read_finish.wait()
+            return row
+        return await original_fetchone(query, parameters)
+
+    db.fetchone = delayed_fetchone  # type: ignore[method-assign]
+
+    in_flight = asyncio.create_task(service.get_config(55))
+    await read_started.wait()
+
+    # Commit a newer config while the old read is paused in flight
+    await service.update_config(55, enabled=True)
+    allow_read_finish.set()
+    await in_flight
+
+    # The stale in-flight read must NOT overwrite the cache with enabled=False
+    fresh = await service.get_config(55)
+    assert fresh.enabled is True
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_update_config_rejects_invalid_column(tmp_path: Path) -> None:
+    db = Database(tmp_path / "leveling_allowlist.db")
+    await db.connect()
+    await db.initialize()
+    service = LevelingService(db)
+
+    with pytest.raises(ValueError, match="Invalid leveling config field"):
+        await service.update_config(1, nonexistent_col=123)
+
+    with pytest.raises(ValueError, match="Invalid leveling config field"):
+        await service.update_config(1, **{"enabled = 1; DROP TABLE member_xp; --": 1})
+
+    await db.close()
