@@ -47,3 +47,31 @@ async def test_prefix_persistence_isolation_and_reset(tmp_path: Path) -> None:
     assert await svc2.get_prefix(1) == "!"
 
     await db.close()
+
+@pytest.mark.asyncio
+async def test_prefix_cache_is_bounded_and_uses_lru(tmp_path: Path) -> None:
+    db = Database(tmp_path / "prefix-cache.db")
+    await db.connect()
+    await db.initialize()
+
+    svc = PrefixService(db, default_prefix="!", max_cache_size=2)
+    await svc.get_prefix(1)
+    await svc.get_prefix(2)
+    await svc.get_prefix(1)  # Guild 1 becomes most recently used.
+    await svc.get_prefix(3)  # Guild 2 should be evicted.
+
+    assert list(svc._cache) == [1, 3]
+    assert len(svc._cache) == 2
+
+    # Evicted entries are safely reloaded from SQLite.
+    assert await svc.get_prefix(2) == "!"
+    assert list(svc._cache) == [3, 2]
+
+    await db.close()
+
+
+def test_prefix_cache_rejects_non_positive_capacity(tmp_path: Path) -> None:
+    db = Database(tmp_path / "prefix-invalid-cache.db")
+    with pytest.raises(ValueError, match="max_cache_size"):
+        PrefixService(db, max_cache_size=0)
+

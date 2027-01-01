@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 from tsukina.database import Database
 
 MAX_PREFIX_LENGTH = 5
@@ -24,15 +26,32 @@ def validate_prefix(raw: str) -> str:
 class PrefixService:
     """Guild-scoped SQLite prefix service with in-memory read cache."""
 
-    def __init__(self, db: Database, *, default_prefix: str = "!") -> None:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        default_prefix: str = "!",
+        max_cache_size: int = 4096,
+    ) -> None:
+        if max_cache_size < 1:
+            raise ValueError("max_cache_size must be at least 1.")
         self.db = db
         self.default_prefix = default_prefix
-        self._cache: dict[int, str] = {}
+        self.max_cache_size = max_cache_size
+        self._cache: OrderedDict[int, str] = OrderedDict()
+
+    def _cache_prefix(self, guild_id: int, prefix: str) -> None:
+        """Store a prefix and evict the least-recently-used guild if full."""
+        self._cache[guild_id] = prefix
+        self._cache.move_to_end(guild_id)
+        while len(self._cache) > self.max_cache_size:
+            self._cache.popitem(last=False)
 
     async def get_prefix(self, guild_id: int | None) -> str:
         if guild_id is None:
             return self.default_prefix
         if guild_id in self._cache:
+            self._cache.move_to_end(guild_id)
             return self._cache[guild_id]
         if self.db.connection is None:
             return self.default_prefix
@@ -41,7 +60,7 @@ class PrefixService:
             (guild_id,),
         )
         prefix = str(row["prefix"]) if row is not None else self.default_prefix
-        self._cache[guild_id] = prefix
+        self._cache_prefix(guild_id, prefix)
         return prefix
 
     async def set_prefix(self, guild_id: int, raw_prefix: str, updated_by: int) -> tuple[str, str]:
@@ -61,7 +80,7 @@ class PrefixService:
                 (guild_id, cleaned, updated_by),
             )
             await self.db.connection.commit()
-        self._cache[guild_id] = cleaned
+        self._cache_prefix(guild_id, cleaned)
         return old_prefix, cleaned
 
     async def reset_prefix(self, guild_id: int) -> str:
@@ -73,5 +92,5 @@ class PrefixService:
                 (guild_id,),
             )
             await self.db.connection.commit()
-        self._cache[guild_id] = self.default_prefix
+        self._cache_prefix(guild_id, self.default_prefix)
         return old_prefix
