@@ -394,3 +394,148 @@ async def test_logging_extension_load_unload_and_command_permissions(tmp_path: P
 
     await db.close()
     await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_logging_rapid_legitimate_state_changes_and_selective_dedup(tmp_path: Path) -> None:
+    db = Database(tmp_path / "logging_dedup_selective.db")
+    await db.connect()
+    await db.initialize()
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.db = db  # type: ignore[attr-defined]
+    cog = Logging(bot)
+    await cog.service.set_enabled(1, True)
+    await cog.service.set_channel(1, "default", 500)
+
+    log_ch = _make_log_channel(500)
+    guild = _make_guild(1, log_channel=log_ch)
+    member = _make_member(10, guild=guild)
+    text_ch = MagicMock(spec=discord.TextChannel, id=100, name="general", mention="<#100>", guild=guild, category_id=None, topic="a", slowmode_delay=0)
+
+    # 1. Voice join -> leave -> rejoin -> move -> move back (all within 10s)
+    vc1 = MagicMock(spec=discord.VoiceChannel, id=701, mention="<#701>")
+    vc2 = MagicMock(spec=discord.VoiceChannel, id=702, mention="<#702>")
+    vs_none = MagicMock(spec=discord.VoiceState, channel=None, mute=False, deaf=False)
+    vs1 = MagicMock(spec=discord.VoiceState, channel=vc1, mute=False, deaf=False)
+    vs2 = MagicMock(spec=discord.VoiceState, channel=vc2, mute=False, deaf=False)
+    await cog.on_voice_state_update(member, vs_none, vs1)
+    await cog.on_voice_state_update(member, vs1, vs_none)
+    await cog.on_voice_state_update(member, vs_none, vs1)
+    await cog.on_voice_state_update(member, vs1, vs2)
+    await cog.on_voice_state_update(member, vs2, vs1)
+    assert log_ch.send.await_count == 5
+
+    # 2. Message edits: A->B (logged), exact duplicate A->B (suppressed), B->A (logged)
+    log_ch.send.reset_mock()
+    m_a = MagicMock(spec=discord.Message, id=10, guild=guild, author=member, channel=text_ch, webhook_id=None, content="A", jump_url="")
+    m_b = MagicMock(spec=discord.Message, id=10, guild=guild, author=member, channel=text_ch, webhook_id=None, content="B", jump_url="")
+    await cog.on_message_edit(m_a, m_b)
+    await cog.on_message_edit(m_a, m_b)  # exact duplicate transition -> suppressed
+    await cog.on_message_edit(m_b, m_a)  # legitimate revert -> logged
+    assert log_ch.send.await_count == 2
+
+    # 3. Role toggle Old -> New -> Old logs both updates
+    log_ch.send.reset_mock()
+    r_old = MagicMock(spec=discord.Role, id=50, name="Old", mention="<@&50>", guild=guild, color=discord.Color.default(), permissions=discord.Permissions.none(), hoist=False, mentionable=False)
+    r_new = MagicMock(spec=discord.Role, id=50, name="New", mention="<@&50>", guild=guild, color=discord.Color.default(), permissions=discord.Permissions.none(), hoist=False, mentionable=False)
+    await cog.on_guild_role_update(r_old, r_new)
+    await cog.on_guild_role_update(r_new, r_old)
+    assert log_ch.send.await_count == 2
+
+    # 4. Channel toggle a -> b -> a logs both updates
+    log_ch.send.reset_mock()
+    ch_b = MagicMock(spec=discord.TextChannel, id=100, name="general-b", mention="<#100>", guild=guild, category_id=None, topic="a", slowmode_delay=0)
+    await cog.on_guild_channel_update(text_ch, ch_b)
+    await cog.on_guild_channel_update(ch_b, text_ch)
+    assert log_ch.send.await_count == 2
+
+    # 5. Member join -> leave -> rejoin logs all 3
+    log_ch.send.reset_mock()
+    await cog.on_member_join(member)
+    await cog.on_member_remove(member)
+    await cog.on_member_join(member)
+    assert log_ch.send.await_count == 3
+
+    # 6. Genuine unique-event duplicates remain suppressed (delete & moderation case)
+    log_ch.send.reset_mock()
+    del_msg = MagicMock(spec=discord.Message, id=777, guild=guild, author=member, channel=text_ch, webhook_id=None, content="bye", attachments=[])
+    await cog.on_message_delete(del_msg)
+    await cog.on_message_delete(del_msg)
+    await cog.log_moderation_action(guild, case_id=12, action="warn", moderator_id=2, target_id=10, reason="r")
+    await cog.log_moderation_action(guild, case_id=12, action="warn", moderator_id=2, target_id=10, reason="r")
+    assert log_ch.send.await_count == 2
+
+    await db.close()
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_logging_reset_confirmation_flows_and_edit_failures(tmp_path: Path) -> None:
+    from tsukina.ui.views import ConfirmActionView
+
+    db = Database(tmp_path / "logging_reset_flows.db")
+    await db.connect()
+    await db.initialize()
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.db = db  # type: ignore[attr-defined]
+    cog = Logging(bot)
+    guild = _make_guild(1)
+    admin = _make_member(10)
+
+    async def _run_reset(decision: bool | None, edit_exc: Exception | None = None):
+        msg = MagicMock(spec=discord.Message)
+        msg.edit = AsyncMock(side_effect=edit_exc) if edit_exc else AsyncMock()
+        ctx = MagicMock(spec=commands.Context, guild=guild, author=admin)
+        captured_view = None
+
+        async def fake_send(*args, **kwargs):
+            nonlocal captured_view
+            captured_view = kwargs["view"]
+            captured_view.confirmed = decision
+            captured_view.stop()
+            return msg
+
+        ctx.send = AsyncMock(side_effect=fake_send)
+        await cog.logging_reset.callback(cog, ctx)
+        return msg, captured_view
+
+    # 1. Cancel leaves config intact
+    await cog.service.set_enabled(1, True)
+    msg, _ = await _run_reset(False)
+    assert (await cog.service.get_config(1)).enabled is True
+    assert msg.edit.call_args.kwargs["embed"].title == "Cancelled"
+
+    # 2. Timeout (confirmed=None) leaves config intact
+    msg, _ = await _run_reset(None)
+    assert (await cog.service.get_config(1)).enabled is True
+    assert msg.edit.call_args.kwargs["embed"].title == "Cancelled"
+
+    # 3. Successful confirm resets config and edits message
+    msg, _ = await _run_reset(True)
+    assert (await cog.service.get_config(1)).enabled is False
+    assert msg.edit.call_args.kwargs["embed"].title == "Logging Reset"
+
+    # 4. Deleted message (NotFound) during edit still resets config cleanly
+    await cog.service.set_enabled(1, True)
+    not_found = discord.NotFound(MagicMock(status=404, reason="Not Found"), "Unknown Message")
+    await _run_reset(True, edit_exc=not_found)
+    assert (await cog.service.get_config(1)).enabled is False
+
+    # 5. HTTPException during edit still resets config cleanly
+    await cog.service.set_enabled(1, True)
+    http_err = discord.HTTPException(MagicMock(status=500, reason="Error"), "Server Error")
+    await _run_reset(True, edit_exc=http_err)
+    assert (await cog.service.get_config(1)).enabled is False
+
+    # 6. Unauthorized user interaction rejected ephemerally
+    view = ConfirmActionView(author_id=admin.id)
+    other_interaction = MagicMock(spec=discord.Interaction)
+    other_interaction.user = _make_member(9999)
+    other_interaction.response.send_message = AsyncMock()
+    allowed = await view.interaction_check(other_interaction)
+    assert allowed is False
+    other_interaction.response.send_message.assert_awaited_once()
+    assert other_interaction.response.send_message.call_args.kwargs["ephemeral"] is True
+
+    await db.close()
+    await bot.close()

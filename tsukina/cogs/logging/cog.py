@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from datetime import datetime, timezone
 
@@ -36,6 +37,22 @@ logger = logging.getLogger(__name__)
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _edit_transition_digest(before_content: str | None, after_content: str | None) -> str:
+    """Return a deterministic short digest for a message edit transition."""
+    payload = f"{before_content or ''}\0{after_content or ''}".encode("utf-8", errors="replace")
+    return hashlib.blake2b(payload, digest_size=8).hexdigest()
+
+
+async def _safe_edit_message(message: discord.Message, *, embed: discord.Embed) -> None:
+    """Edit a confirmation message safely without masking unrelated exceptions."""
+    try:
+        await message.edit(embed=embed, view=None)
+    except discord.NotFound:
+        logger.debug("Logging reset confirmation message was already deleted or expired.")
+    except discord.HTTPException as exc:
+        logger.warning("Failed to update logging reset confirmation message: %s", exc)
 
 
 def _format_user(user: discord.abc.User) -> str:
@@ -114,7 +131,7 @@ class Logging(commands.Cog):
             after.guild,
             "message_edit",
             embed,
-            dedup_key=f"edit:{after.id}:{hash(after.content)}",
+            dedup_key=f"edit:{after.id}:{_edit_transition_digest(before.content, after.content)}",
         )
 
     @commands.Cog.listener()
@@ -152,12 +169,7 @@ class Logging(commands.Cog):
         if member.created_at is not None:
             add_safe_field(embed, "Account Created", f"<t:{int(member.created_at.timestamp())}:R>", inline=True)
         embed.timestamp = _utc_now()
-        await self.service.dispatch_log(
-            member.guild,
-            "member_join",
-            embed,
-            dedup_key=f"join:{member.id}",
-        )
+        await self.service.dispatch_log(member.guild, "member_join", embed)
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member) -> None:
@@ -170,12 +182,7 @@ class Logging(commands.Cog):
             color=CYBER_VOID_WARNING,
         )
         embed.timestamp = _utc_now()
-        await self.service.dispatch_log(
-            member.guild,
-            "member_leave",
-            embed,
-            dedup_key=f"leave:{member.id}",
-        )
+        await self.service.dispatch_log(member.guild, "member_leave", embed)
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild: discord.Guild, user: discord.User | discord.Member) -> None:
@@ -185,7 +192,7 @@ class Logging(commands.Cog):
             color=CYBER_VOID_ERROR,
         )
         embed.timestamp = _utc_now()
-        await self.service.dispatch_log(guild, "member_ban", embed, dedup_key=f"ban:{user.id}")
+        await self.service.dispatch_log(guild, "member_ban", embed)
 
     @commands.Cog.listener()
     async def on_member_unban(self, guild: discord.Guild, user: discord.User) -> None:
@@ -195,7 +202,7 @@ class Logging(commands.Cog):
             color=CYBER_VOID_SUCCESS,
         )
         embed.timestamp = _utc_now()
-        await self.service.dispatch_log(guild, "member_ban", embed, dedup_key=f"unban:{user.id}")
+        await self.service.dispatch_log(guild, "member_ban", embed)
 
     @commands.Cog.listener()
     async def on_guild_role_create(self, role: discord.Role) -> None:
@@ -238,12 +245,7 @@ class Logging(commands.Cog):
             color=CYBER_VOID_ACCENT,
         )
         embed.timestamp = _utc_now()
-        await self.service.dispatch_log(
-            after.guild,
-            "role",
-            embed,
-            dedup_key=f"role_update:{after.id}:{'|'.join(changes)}",
-        )
+        await self.service.dispatch_log(after.guild, "role", embed)
 
     @commands.Cog.listener()
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel) -> None:
@@ -290,12 +292,7 @@ class Logging(commands.Cog):
             color=CYBER_VOID_ACCENT,
         )
         embed.timestamp = _utc_now()
-        await self.service.dispatch_log(
-            after.guild,
-            "channel",
-            embed,
-            dedup_key=f"ch_update:{after.id}:{'|'.join(changes)}",
-        )
+        await self.service.dispatch_log(after.guild, "channel", embed)
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -310,12 +307,10 @@ class Logging(commands.Cog):
             title = "Voice Joined"
             desc = f"**Member:** {_format_user(member)}\n**Channel:** {after.channel.mention}"
             color = CYBER_VOID_SUCCESS
-            token = f"join:{after.channel.id}"
         elif before.channel is not None and after.channel is None:
             title = "Voice Left"
             desc = f"**Member:** {_format_user(member)}\n**Channel:** {before.channel.mention}"
             color = CYBER_VOID_WARNING
-            token = f"leave:{before.channel.id}"
         elif before.channel is not None and after.channel is not None and before.channel.id != after.channel.id:
             title = "Voice Moved"
             desc = (
@@ -324,7 +319,6 @@ class Logging(commands.Cog):
                 f"**To:** {after.channel.mention}"
             )
             color = CYBER_VOID_ACCENT
-            token = f"move:{before.channel.id}:{after.channel.id}"
         else:
             state_changes: list[str] = []
             if before.mute != after.mute:
@@ -336,16 +330,10 @@ class Logging(commands.Cog):
             title = "Voice State Updated"
             desc = f"**Member:** {_format_user(member)}\n" + "\n".join(state_changes)
             color = CYBER_VOID_ACCENT
-            token = f"state:{'|'.join(state_changes)}"
 
         embed = cyber_embed(title, desc, color=color)
         embed.timestamp = _utc_now()
-        await self.service.dispatch_log(
-            member.guild,
-            "voice",
-            embed,
-            dedup_key=f"voice:{member.id}:{token}",
-        )
+        await self.service.dispatch_log(member.guild, "voice", embed)
 
     # ------------------------------------------------------------------
     # Commands (/logging & !logging)
@@ -487,13 +475,13 @@ class Logging(commands.Cog):
         )
         await view.wait()
         if view.confirmed is not True:
-            await msg.edit(
+            await _safe_edit_message(
+                msg,
                 embed=error_embed("Cancelled", "Logging configuration reset was cancelled."),
-                view=None,
             )
             return
         await self.service.reset_config(ctx.guild.id)
-        await msg.edit(
+        await _safe_edit_message(
+            msg,
             embed=success_embed("Logging Reset", "All logging settings for this server have been reset."),
-            view=None,
         )
