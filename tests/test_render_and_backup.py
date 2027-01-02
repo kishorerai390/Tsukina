@@ -19,7 +19,8 @@ from tsukina.services.backup_service import BackupConfig, BackupService
 
 
 def test_render_port_host_and_voice_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DISCORD_TOKEN", "test-token")
+    monkeypatch.setenv("BOT_TOKEN", "test-token")
+    monkeypatch.delenv("DISCORD_TOKEN", raising=False)
     monkeypatch.delenv("PORT", raising=False)
     monkeypatch.delenv("DASHBOARD_PORT", raising=False)
     monkeypatch.delenv("DASHBOARD_HOST", raising=False)
@@ -34,6 +35,14 @@ def test_render_port_host_and_voice_dependencies(monkeypatch: pytest.MonkeyPatch
 
     assert importlib.util.find_spec("nacl") is not None
     assert importlib.util.find_spec("davey") is not None
+
+
+def test_config_requires_bot_token_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("BOT_TOKEN", raising=False)
+    monkeypatch.setenv("DISCORD_TOKEN", "wrong-env-var")
+
+    with pytest.raises(RuntimeError, match="BOT_TOKEN is missing"):
+        Config.load()
 
 
 @pytest.mark.asyncio
