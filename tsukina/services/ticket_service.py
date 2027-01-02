@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from dataclasses import dataclass
@@ -174,6 +175,15 @@ class TicketService:
     def discard_open_channel(self, channel_id: int) -> None:
         """Remove a stale channel ID from the in-memory open-ticket set."""
         self._open_ticket_channels.discard(channel_id)
+
+    async def _rollback_quietly(self) -> None:
+        """Roll back the shared SQLite connection without masking the original error or cancellation."""
+        if self.db.connection is None:
+            return
+        try:
+            await asyncio.shield(self.db.connection.rollback())
+        except Exception as exc:
+            logger.warning("SQLite rollback failed during ticket cleanup: %s", exc)
 
     # ------------------------------------------------------------------
     # Configuration
@@ -393,16 +403,20 @@ class TicketService:
         if self.db.connection is None:
             raise RuntimeError("Database is not connected.")
         async with self.db._lock:
-            cur = await self.db.connection.execute(
-                """
-                UPDATE tickets SET channel_id = ?, status = 'OPEN'
-                WHERE guild_id = ? AND ticket_number = ? AND status = 'RESERVED'
-                """,
-                (channel_id, guild_id, ticket_number),
-            )
-            updated = cur.rowcount > 0
-            await cur.close()
-            await self.db.connection.commit()
+            try:
+                cur = await self.db.connection.execute(
+                    """
+                    UPDATE tickets SET channel_id = ?, status = 'OPEN'
+                    WHERE guild_id = ? AND ticket_number = ? AND status = 'RESERVED'
+                    """,
+                    (channel_id, guild_id, ticket_number),
+                )
+                updated = cur.rowcount > 0
+                await cur.close()
+                await self.db.connection.commit()
+            except BaseException:
+                await self._rollback_quietly()
+                raise
             if updated:
                 self._open_ticket_channels.add(int(channel_id))
         if not updated:
@@ -498,17 +512,21 @@ class TicketService:
             finally:
                 await ch_cur.close()
             channel_id = int(ch_row["channel_id"]) if ch_row is not None and ch_row["channel_id"] is not None else None
-            cur = await self.db.connection.execute(
-                """
-                UPDATE tickets
-                SET status = 'CLOSED', close_reason = ?, closed_at = CURRENT_TIMESTAMP
-                WHERE guild_id = ? AND ticket_number = ? AND status = 'OPEN'
-                """,
-                (clean_reason, guild_id, ticket_number),
-            )
-            ok = cur.rowcount > 0
-            await cur.close()
-            await self.db.connection.commit()
+            try:
+                cur = await self.db.connection.execute(
+                    """
+                    UPDATE tickets
+                    SET status = 'CLOSED', close_reason = ?, closed_at = CURRENT_TIMESTAMP
+                    WHERE guild_id = ? AND ticket_number = ? AND status = 'OPEN'
+                    """,
+                    (clean_reason, guild_id, ticket_number),
+                )
+                ok = cur.rowcount > 0
+                await cur.close()
+                await self.db.connection.commit()
+            except BaseException:
+                await self._rollback_quietly()
+                raise
             if ok and channel_id is not None:
                 self._open_ticket_channels.discard(channel_id)
         if not ok:
@@ -530,17 +548,21 @@ class TicketService:
             finally:
                 await ch_cur.close()
             channel_id = int(ch_row["channel_id"]) if ch_row is not None and ch_row["channel_id"] is not None else None
-            cur = await self.db.connection.execute(
-                """
-                UPDATE tickets
-                SET status = 'OPEN', close_reason = NULL, closed_at = NULL
-                WHERE guild_id = ? AND ticket_number = ? AND status = 'CLOSED'
-                """,
-                (guild_id, ticket_number),
-            )
-            ok = cur.rowcount > 0
-            await cur.close()
-            await self.db.connection.commit()
+            try:
+                cur = await self.db.connection.execute(
+                    """
+                    UPDATE tickets
+                    SET status = 'OPEN', close_reason = NULL, closed_at = NULL
+                    WHERE guild_id = ? AND ticket_number = ? AND status = 'CLOSED'
+                    """,
+                    (guild_id, ticket_number),
+                )
+                ok = cur.rowcount > 0
+                await cur.close()
+                await self.db.connection.commit()
+            except BaseException:
+                await self._rollback_quietly()
+                raise
             if ok and channel_id is not None:
                 self._open_ticket_channels.add(channel_id)
         if not ok:
@@ -562,16 +584,20 @@ class TicketService:
             finally:
                 await ch_cur.close()
             channel_id = int(ch_row["channel_id"]) if ch_row is not None and ch_row["channel_id"] is not None else None
-            cur = await self.db.connection.execute(
-                """
-                UPDATE tickets SET status = 'DELETED'
-                WHERE guild_id = ? AND ticket_number = ? AND status IN ('OPEN', 'CLOSED')
-                """,
-                (guild_id, ticket_number),
-            )
-            ok = cur.rowcount > 0
-            await cur.close()
-            await self.db.connection.commit()
+            try:
+                cur = await self.db.connection.execute(
+                    """
+                    UPDATE tickets SET status = 'DELETED'
+                    WHERE guild_id = ? AND ticket_number = ? AND status IN ('OPEN', 'CLOSED')
+                    """,
+                    (guild_id, ticket_number),
+                )
+                ok = cur.rowcount > 0
+                await cur.close()
+                await self.db.connection.commit()
+            except BaseException:
+                await self._rollback_quietly()
+                raise
             if ok and channel_id is not None:
                 self._open_ticket_channels.discard(channel_id)
         if not ok:

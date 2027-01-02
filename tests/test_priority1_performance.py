@@ -341,3 +341,148 @@ async def test_ticket_transitions_read_channel_before_commit(tmp_path: Path) -> 
     assert svc.is_open_ticket_channel(8001) is False
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_ticket_transitions_commit_failure_preserves_cache_and_db_status(tmp_path: Path) -> None:
+    """Simulated SQLite commit failure must not change _open_ticket_channels or persisted ticket status."""
+    db = Database(tmp_path / "tickets_commit_fail.db")
+    await db.connect()
+    await db.initialize()
+    svc = TicketService(db)
+    await svc.hydrate_open_channels()
+
+    assert db.connection is not None
+    real_commit = db.connection.commit
+
+    async def _fail_commit() -> None:
+        raise RuntimeError("simulated sqlite commit failure")
+
+    async def _read_persisted_status(guild_id: int, ticket_number: int) -> str:
+        # Read from a separate read-only connection to verify true persisted state on disk
+        reader = Database(tmp_path / "tickets_commit_fail.db")
+        await reader.connect()
+        try:
+            row = await reader.fetchone(
+                "SELECT status FROM tickets WHERE guild_id = ? AND ticket_number = ?",
+                (guild_id, ticket_number),
+            )
+            assert row is not None
+            return str(row["status"])
+        finally:
+            await reader.close()
+
+    # 1. finalize_ticket commit failure (RESERVED -> OPEN must not take effect)
+    reserved = await svc.reserve_ticket(1, 1001, "support")
+    db.connection.commit = _fail_commit  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated sqlite commit failure"):
+        await svc.finalize_ticket(1, reserved.ticket_number, 9101)
+    db.connection.commit = real_commit  # type: ignore[method-assign]
+    assert 9101 not in svc._open_ticket_channels
+    assert await _read_persisted_status(1, reserved.ticket_number) == "RESERVED"
+    assert (await svc.get_ticket(1, reserved.ticket_number)).status == "RESERVED"  # type: ignore[union-attr]
+
+    # Now finalize succeeds
+    opened = await svc.finalize_ticket(1, reserved.ticket_number, 9101)
+    assert opened.status == "OPEN"
+    assert 9101 in svc._open_ticket_channels
+
+    # 2. close_ticket commit failure (OPEN -> CLOSED must not take effect)
+    db.connection.commit = _fail_commit  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated sqlite commit failure"):
+        await svc.close_ticket(1, opened.ticket_number, "nope")
+    db.connection.commit = real_commit  # type: ignore[method-assign]
+    assert 9101 in svc._open_ticket_channels
+    assert await _read_persisted_status(1, opened.ticket_number) == "OPEN"
+    assert (await svc.get_ticket(1, opened.ticket_number)).status == "OPEN"  # type: ignore[union-attr]
+
+    # Now close succeeds
+    await svc.close_ticket(1, opened.ticket_number, "ok")
+    assert 9101 not in svc._open_ticket_channels
+
+    # 3. reopen_ticket commit failure (CLOSED -> OPEN must not take effect)
+    db.connection.commit = _fail_commit  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated sqlite commit failure"):
+        await svc.reopen_ticket(1, opened.ticket_number)
+    db.connection.commit = real_commit  # type: ignore[method-assign]
+    assert 9101 not in svc._open_ticket_channels
+    assert await _read_persisted_status(1, opened.ticket_number) == "CLOSED"
+    assert (await svc.get_ticket(1, opened.ticket_number)).status == "CLOSED"  # type: ignore[union-attr]
+
+    # Now reopen succeeds
+    await svc.reopen_ticket(1, opened.ticket_number)
+    assert 9101 in svc._open_ticket_channels
+
+    # 4. delete_ticket commit failure (OPEN -> DELETED must not take effect)
+    db.connection.commit = _fail_commit  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated sqlite commit failure"):
+        await svc.delete_ticket(1, opened.ticket_number)
+    db.connection.commit = real_commit  # type: ignore[method-assign]
+    assert 9101 in svc._open_ticket_channels
+    assert await _read_persisted_status(1, opened.ticket_number) == "OPEN"
+    assert (await svc.get_ticket(1, opened.ticket_number)).status == "OPEN"  # type: ignore[union-attr]
+
+    # Unrelated commit afterwards must NOT accidentally persist the rolled-back delete
+    await db.execute("INSERT INTO guild_settings (guild_id, prefix) VALUES (1, '!')")
+    assert await _read_persisted_status(1, opened.ticket_number) == "OPEN"
+    assert 9101 in svc._open_ticket_channels
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_ticket_hydrate_event_coordinated_race_with_transitions(tmp_path: Path) -> None:
+    """Deterministic event-coordinated test for hydrate_open_channels racing with finalize/close."""
+    db = Database(tmp_path / "tickets_hydrate_events.db")
+    await db.connect()
+    await db.initialize()
+    svc = TicketService(db)
+
+    r1 = await svc.reserve_ticket(1, 2001, "general")
+    await svc.finalize_ticket(1, r1.ticket_number, 6101)
+    r2 = await svc.reserve_ticket(1, 2002, "general")
+    r3 = await svc.reserve_ticket(1, 2003, "general")
+    await svc.finalize_ticket(1, r3.ticket_number, 6103)
+
+    # Clear in-memory cache to simulate startup before cog_load finishes
+    svc._open_ticket_channels = set()
+    svc._open_channels_hydrated = False
+
+    assert db.connection is not None
+    real_execute = db.connection.execute
+    hydrate_in_lock = asyncio.Event()
+    release_hydrate = asyncio.Event()
+
+    async def _gated_execute(query: str, parameters=()):
+        cur = await real_execute(query, parameters)
+        if "SELECT channel_id FROM tickets WHERE status = 'OPEN'" in query:
+            hydrate_in_lock.set()
+            await release_hydrate.wait()
+        return cur
+
+    db.connection.execute = _gated_execute  # type: ignore[method-assign]
+
+    hydrate_task = asyncio.create_task(svc.hydrate_open_channels())
+    await asyncio.wait_for(hydrate_in_lock.wait(), timeout=5.0)
+
+    # Start finalize(r2 -> 6102) and close(r3 / 6103) while hydrate holds db._lock
+    finalize_task = asyncio.create_task(svc.finalize_ticket(1, r2.ticket_number, 6102))
+    close_task = asyncio.create_task(svc.close_ticket(1, r3.ticket_number, "done"))
+
+    # Give event loop ticks so both transition tasks block waiting on db._lock
+    await asyncio.sleep(0.02)
+    assert not finalize_task.done()
+    assert not close_task.done()
+    assert svc._open_channels_hydrated is False
+
+    # Release hydrate; transitions must serialize after hydrate finishes assigning state
+    release_hydrate.set()
+    hydrated_count, _, _ = await asyncio.gather(hydrate_task, finalize_task, close_task)
+    db.connection.execute = real_execute  # type: ignore[method-assign]
+
+    # Hydrate saw {6101, 6103}, then finalize added 6102 and close removed 6103 -> {6101, 6102}
+    assert hydrated_count == 2
+    assert svc._open_channels_hydrated is True
+    assert svc._open_ticket_channels == {6101, 6102}
+
+    await db.close()
