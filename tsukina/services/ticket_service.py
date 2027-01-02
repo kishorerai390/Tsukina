@@ -177,13 +177,36 @@ class TicketService:
         self._open_ticket_channels.discard(channel_id)
 
     async def _rollback_quietly(self) -> None:
-        """Roll back the shared SQLite connection without masking the original error or cancellation."""
+        """Roll back the shared SQLite connection without releasing db._lock early.
+
+        A single ``asyncio.shield()`` does not stop a subsequent cancellation from
+        unwinding the waiter and releasing ``db._lock`` while the inner rollback task
+        is still running. Wait until the rollback task actually finishes, log any
+        rollback failure once, and propagate cancellation only after cleanup completes.
+        """
         if self.db.connection is None:
             return
-        try:
-            await asyncio.shield(self.db.connection.rollback())
-        except Exception as exc:
-            logger.warning("SQLite rollback failed during ticket cleanup: %s", exc)
+        rollback_task = asyncio.create_task(self.db.connection.rollback())
+        cancelled = False
+        logged = False
+        while not rollback_task.done():
+            try:
+                await asyncio.shield(rollback_task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except Exception as exc:
+                logger.warning("SQLite rollback failed during ticket cleanup: %s", exc)
+                logged = True
+                break
+        if rollback_task.done() and not logged:
+            if rollback_task.cancelled():
+                logger.warning("SQLite rollback task was cancelled directly during ticket cleanup.")
+            else:
+                exc = rollback_task.exception()
+                if exc is not None:
+                    logger.warning("SQLite rollback failed during ticket cleanup: %s", exc)
+        if cancelled:
+            raise asyncio.CancelledError
 
     # ------------------------------------------------------------------
     # Configuration

@@ -486,3 +486,205 @@ async def test_ticket_hydrate_event_coordinated_race_with_transitions(tmp_path: 
     assert svc._open_ticket_channels == {6101, 6102}
 
     await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_count", [1, 2, 5])
+async def test_ticket_rollback_holds_lock_across_repeated_cancellations(
+    tmp_path: Path,
+    cancel_count: int,
+) -> None:
+    """Single, double, or repeated cancels must not release db._lock before rollback completes."""
+    db = Database(tmp_path / f"tickets_cancel_{cancel_count}.db")
+    await db.connect()
+    await db.initialize()
+    svc = TicketService(db)
+    await svc.hydrate_open_channels()
+
+    r1 = await svc.reserve_ticket(1, 3001, "support")
+    assert db.connection is not None
+    real_commit = db.connection.commit
+    real_rollback = db.connection.rollback
+
+    entered_commit = asyncio.Event()
+    entered_rollback = asyncio.Event()
+    allow_rollback_finish = asyncio.Event()
+    rollback_finished = asyncio.Event()
+    waiter_acquired_lock = asyncio.Event()
+    timeline: list[str] = []
+
+    async def _slow_commit() -> None:
+        timeline.append("commit_enter")
+        entered_commit.set()
+        await asyncio.sleep(10)
+
+    async def _gated_rollback() -> None:
+        timeline.append("rollback_start")
+        entered_rollback.set()
+        await allow_rollback_finish.wait()
+        await real_rollback()
+        timeline.append("rollback_done")
+        rollback_finished.set()
+
+    async def _concurrent_waiter() -> str:
+        status = (await svc.get_ticket(1, r1.ticket_number)).status  # type: ignore[union-attr]
+        waiter_acquired_lock.set()
+        timeline.append(f"waiter_read:{status}")
+        return status
+
+    db.connection.commit = _slow_commit  # type: ignore[method-assign]
+    db.connection.rollback = _gated_rollback  # type: ignore[method-assign]
+
+    task = asyncio.create_task(svc.finalize_ticket(1, r1.ticket_number, 9501))
+    await asyncio.wait_for(entered_commit.wait(), timeout=5.0)
+
+    # First cancel triggers _rollback_quietly()
+    task.cancel()
+    await asyncio.wait_for(entered_rollback.wait(), timeout=5.0)
+
+    # Spawn a concurrent waiter while rollback is in progress
+    waiter = asyncio.create_task(_concurrent_waiter())
+
+    # Send any remaining cancellations while awaiting rollback completion
+    for _ in range(cancel_count - 1):
+        task.cancel()
+        await asyncio.sleep(0)
+
+    # Neither the cancelled task nor the waiter may proceed while rollback is blocked
+    await asyncio.sleep(0.02)
+    assert not rollback_finished.is_set()
+    assert not task.done()
+    assert db._lock.locked() is True
+    assert not waiter_acquired_lock.is_set()
+
+    # Release rollback; task propagates CancelledError and waiter sees clean RESERVED state
+    allow_rollback_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    seen_status = await asyncio.wait_for(waiter, timeout=5.0)
+
+    db.connection.commit = real_commit  # type: ignore[method-assign]
+    db.connection.rollback = real_rollback  # type: ignore[method-assign]
+
+    assert seen_status == "RESERVED"
+    assert 9501 not in svc._open_ticket_channels
+    assert not db._lock.locked()
+    assert timeline.index("rollback_done") < timeline.index("waiter_read:RESERVED")
+
+    # A subsequent transaction must commit cleanly without being rolled back
+    opened = await svc.finalize_ticket(1, r1.ticket_number, 9501)
+    assert opened.status == "OPEN"
+    assert 9501 in svc._open_ticket_channels
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_ticket_rollback_failure_preserves_original_exception_and_logs(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """If both commit and rollback fail, log rollback error once and preserve original exception."""
+    import logging
+
+    db = Database(tmp_path / "tickets_rb_fail.db")
+    await db.connect()
+    await db.initialize()
+    svc = TicketService(db)
+    await svc.hydrate_open_channels()
+
+    r = await svc.reserve_ticket(1, 4001, "billing")
+    assert db.connection is not None
+    real_commit = db.connection.commit
+    real_rollback = db.connection.rollback
+
+    async def _fail_commit() -> None:
+        raise ValueError("ORIGINAL_COMMIT_ERROR")
+
+    async def _fail_rollback() -> None:
+        raise RuntimeError("SECONDARY_ROLLBACK_ERROR")
+
+    db.connection.commit = _fail_commit  # type: ignore[method-assign]
+    db.connection.rollback = _fail_rollback  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.WARNING), pytest.raises(ValueError, match="ORIGINAL_COMMIT_ERROR"):
+        await svc.finalize_ticket(1, r.ticket_number, 9601)
+
+    db.connection.commit = real_commit  # type: ignore[method-assign]
+    db.connection.rollback = real_rollback  # type: ignore[method-assign]
+    await real_rollback()
+
+    assert not db._lock.locked()
+    assert 9601 not in svc._open_ticket_channels
+    matching = [rec for rec in caplog.records if "SECONDARY_ROLLBACK_ERROR" in rec.message]
+    assert len(matching) == 1
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_all_four_ticket_transitions_safe_under_double_cancel(tmp_path: Path) -> None:
+    """Verify finalize, close, reopen, and delete all hold db._lock and stay clean under double cancel."""
+    db = Database(tmp_path / "tickets_four_double_cancel.db")
+    await db.connect()
+    await db.initialize()
+    svc = TicketService(db)
+    await svc.hydrate_open_channels()
+
+    assert db.connection is not None
+    real_commit = db.connection.commit
+    real_rollback = db.connection.rollback
+
+    async def _run_double_cancel(coro, expected_status: str, expected_in_cache: bool, channel_id: int, ticket_num: int):
+        entered_commit = asyncio.Event()
+        entered_rollback = asyncio.Event()
+        allow_finish = asyncio.Event()
+
+        async def _slow_commit() -> None:
+            entered_commit.set()
+            await asyncio.sleep(10)
+
+        async def _gated_rollback() -> None:
+            entered_rollback.set()
+            await allow_finish.wait()
+            await real_rollback()
+
+        db.connection.commit = _slow_commit  # type: ignore[method-assign]
+        db.connection.rollback = _gated_rollback  # type: ignore[method-assign]
+
+        task = asyncio.create_task(coro)
+        await asyncio.wait_for(entered_commit.wait(), timeout=5.0)
+        task.cancel()
+        await asyncio.wait_for(entered_rollback.wait(), timeout=5.0)
+        task.cancel()
+        await asyncio.sleep(0.02)
+
+        assert db._lock.locked() is True
+        assert not task.done()
+
+        allow_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        db.connection.commit = real_commit  # type: ignore[method-assign]
+        db.connection.rollback = real_rollback  # type: ignore[method-assign]
+        assert not db._lock.locked()
+        assert (await svc.get_ticket(1, ticket_num)).status == expected_status  # type: ignore[union-attr]
+        assert (channel_id in svc._open_ticket_channels) is expected_in_cache
+
+    res = await svc.reserve_ticket(1, 5001, "general")
+    await _run_double_cancel(svc.finalize_ticket(1, res.ticket_number, 9701), "RESERVED", False, 9701, res.ticket_number)
+    await svc.finalize_ticket(1, res.ticket_number, 9701)
+
+    await _run_double_cancel(svc.close_ticket(1, res.ticket_number, "nope"), "OPEN", True, 9701, res.ticket_number)
+    await svc.close_ticket(1, res.ticket_number, "ok")
+
+    await _run_double_cancel(svc.reopen_ticket(1, res.ticket_number), "CLOSED", False, 9701, res.ticket_number)
+    await svc.reopen_ticket(1, res.ticket_number)
+
+    await _run_double_cancel(svc.delete_ticket(1, res.ticket_number), "OPEN", True, 9701, res.ticket_number)
+    await svc.delete_ticket(1, res.ticket_number)
+    assert (await svc.get_ticket(1, res.ticket_number)).status == "DELETED"  # type: ignore[union-attr]
+    assert 9701 not in svc._open_ticket_channels
+
+    await db.close()
