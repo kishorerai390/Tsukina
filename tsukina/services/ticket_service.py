@@ -138,6 +138,42 @@ class TicketService:
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._open_ticket_channels: set[int] = set()
+        self._open_channels_hydrated = False
+
+    async def hydrate_open_channels(self) -> int:
+        """Load all OPEN ticket channel IDs from SQLite into memory for O(1) message filtering."""
+        if self.db.connection is None:
+            self._open_channels_hydrated = False
+            logger.warning("Cannot hydrate open ticket channels: database is not connected.")
+            return 0
+        try:
+            async with self.db._lock:
+                cur = await self.db.connection.execute(
+                    "SELECT channel_id FROM tickets WHERE status = 'OPEN' AND channel_id IS NOT NULL"
+                )
+                try:
+                    rows = await cur.fetchall()
+                finally:
+                    await cur.close()
+                open_ids = {int(row["channel_id"]) for row in rows if row["channel_id"] is not None}
+            self._open_ticket_channels = open_ids
+            self._open_channels_hydrated = True
+            return len(open_ids)
+        except Exception as exc:
+            self._open_channels_hydrated = False
+            logger.warning("Failed to hydrate open ticket channels; falling back to SQLite lookups: %s", exc)
+            return 0
+
+    def is_open_ticket_channel(self, channel_id: int) -> bool:
+        """Return True if `channel_id` is a known OPEN ticket channel (or True when unhydrated)."""
+        if not self._open_channels_hydrated:
+            return True
+        return channel_id in self._open_ticket_channels
+
+    def discard_open_channel(self, channel_id: int) -> None:
+        """Remove a stale channel ID from the in-memory open-ticket set."""
+        self._open_ticket_channels.discard(channel_id)
 
     # ------------------------------------------------------------------
     # Configuration
@@ -367,6 +403,8 @@ class TicketService:
             updated = cur.rowcount > 0
             await cur.close()
             await self.db.connection.commit()
+            if updated:
+                self._open_ticket_channels.add(int(channel_id))
         if not updated:
             raise TicketError(f"Ticket #{ticket_number} is not in RESERVED state.")
         ticket = await self.get_ticket(guild_id, ticket_number)
@@ -462,6 +500,17 @@ class TicketService:
             ok = cur.rowcount > 0
             await cur.close()
             await self.db.connection.commit()
+            if ok:
+                ch_cur = await self.db.connection.execute(
+                    "SELECT channel_id FROM tickets WHERE guild_id = ? AND ticket_number = ?",
+                    (guild_id, ticket_number),
+                )
+                try:
+                    ch_row = await ch_cur.fetchone()
+                finally:
+                    await ch_cur.close()
+                if ch_row is not None and ch_row["channel_id"] is not None:
+                    self._open_ticket_channels.discard(int(ch_row["channel_id"]))
         if not ok:
             raise TicketError(f"Ticket #{ticket_number} is not OPEN.")
         ticket = await self.get_ticket(guild_id, ticket_number)
@@ -483,6 +532,17 @@ class TicketService:
             ok = cur.rowcount > 0
             await cur.close()
             await self.db.connection.commit()
+            if ok:
+                ch_cur = await self.db.connection.execute(
+                    "SELECT channel_id FROM tickets WHERE guild_id = ? AND ticket_number = ?",
+                    (guild_id, ticket_number),
+                )
+                try:
+                    ch_row = await ch_cur.fetchone()
+                finally:
+                    await ch_cur.close()
+                if ch_row is not None and ch_row["channel_id"] is not None:
+                    self._open_ticket_channels.add(int(ch_row["channel_id"]))
         if not ok:
             raise TicketError(f"Ticket #{ticket_number} is not CLOSED.")
         ticket = await self.get_ticket(guild_id, ticket_number)
@@ -503,6 +563,17 @@ class TicketService:
             ok = cur.rowcount > 0
             await cur.close()
             await self.db.connection.commit()
+            if ok:
+                ch_cur = await self.db.connection.execute(
+                    "SELECT channel_id FROM tickets WHERE guild_id = ? AND ticket_number = ?",
+                    (guild_id, ticket_number),
+                )
+                try:
+                    ch_row = await ch_cur.fetchone()
+                finally:
+                    await ch_cur.close()
+                if ch_row is not None and ch_row["channel_id"] is not None:
+                    self._open_ticket_channels.discard(int(ch_row["channel_id"]))
         if not ok:
             raise TicketError(f"Ticket #{ticket_number} cannot be deleted.")
         ticket = await self.get_ticket(guild_id, ticket_number)

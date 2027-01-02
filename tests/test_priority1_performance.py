@@ -1,0 +1,238 @@
+"""Regression tests for Phase 2 Priority 1: Automod config cache & Ticket open-channel fast path."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+from discord.ext import commands
+
+from tsukina.cogs.automod.cog import Automod
+from tsukina.cogs.tickets.cog import Tickets
+from tsukina.database import Database
+from tsukina.services.ticket_service import TicketService
+
+
+@pytest.mark.asyncio
+async def test_automod_config_cache_invalidation_and_lru(tmp_path: Path) -> None:
+    db = Database(tmp_path / "automod_cache.db")
+    await db.connect()
+    await db.initialize()
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.db = db  # type: ignore[attr-defined]
+    cog = Automod(bot)
+    cog._config_cache_max_entries = 2
+
+    original_fetchone = db.fetchone
+    fetch_count = 0
+
+    async def counted_fetchone(query: str, parameters=()):
+        nonlocal fetch_count
+        fetch_count += 1
+        return await original_fetchone(query, parameters)
+
+    db.fetchone = counted_fetchone  # type: ignore[method-assign]
+
+    # Cache hit & miss
+    first = await cog.get_config(1)
+    second = await cog.get_config(1)
+    assert first.enabled is False
+    assert second is first
+    assert fetch_count == 1
+
+    # Write invalidation for all mutators
+    await cog.set_enabled(1, True)
+    assert (await cog.get_config(1)).enabled is True
+    assert fetch_count == 2
+
+    await cog.update_threshold(1, "mentions_threshold", 9)
+    assert (await cog.get_config(1)).mentions_threshold == 9
+    assert fetch_count == 3
+
+    await cog.toggle_exempt_role(1, 456)
+    assert (await cog.get_config(1)).exempt_roles == (456,)
+    assert fetch_count == 4
+
+    await cog.toggle_exempt_channel(1, 789)
+    assert (await cog.get_config(1)).exempt_channels == (789,)
+    assert fetch_count == 5
+
+    # Multi-guild isolation & bounded LRU eviction
+    await cog.get_config(2)
+    await cog.get_config(3)
+    assert len(cog._config_cache) == 2
+    assert 1 not in cog._config_cache
+    assert 2 in cog._config_cache and 3 in cog._config_cache
+
+    await db.close()
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_automod_config_cache_rejects_stale_in_flight_read(tmp_path: Path) -> None:
+    db = Database(tmp_path / "automod_stale.db")
+    await db.connect()
+    await db.initialize()
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.db = db  # type: ignore[attr-defined]
+    cog = Automod(bot)
+
+    read_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+    original_fetchone = db.fetchone
+    intercepted = False
+
+    async def delayed_fetchone(query: str, parameters=()):
+        nonlocal intercepted
+        if not intercepted and "FROM automod_configs" in query:
+            intercepted = True
+            row = await original_fetchone(query, parameters)
+            read_started.set()
+            await allow_finish.wait()
+            return row
+        return await original_fetchone(query, parameters)
+
+    db.fetchone = delayed_fetchone  # type: ignore[method-assign]
+
+    in_flight = asyncio.create_task(cog.get_config(42))
+    await read_started.wait()
+    await cog.set_enabled(42, True)
+    allow_finish.set()
+    await in_flight
+
+    # Stale read must NOT repopulate cache with enabled=False
+    assert (await cog.get_config(42)).enabled is True
+    assert isinstance(cog._config_cache_version, int)
+
+    await db.close()
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_automod_concurrent_config_updates_multi_guild(tmp_path: Path) -> None:
+    db = Database(tmp_path / "automod_concurrent.db")
+    await db.connect()
+    await db.initialize()
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.db = db  # type: ignore[attr-defined]
+    cog = Automod(bot)
+
+    await asyncio.gather(*(cog.set_enabled(gid, gid % 2 == 0) for gid in range(1, 11)))
+    results = await asyncio.gather(*(cog.get_config(gid) for gid in range(1, 11)))
+    for gid, cfg in zip(range(1, 11), results):
+        assert cfg.guild_id == gid
+        assert cfg.enabled is (gid % 2 == 0)
+
+    await db.close()
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_ticket_open_channel_fast_path_lifecycle_and_restart(tmp_path: Path) -> None:
+    db_path = tmp_path / "tickets_fastpath.db"
+    db = Database(db_path)
+    await db.connect()
+    await db.initialize()
+
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.db = db  # type: ignore[attr-defined]
+    cog = Tickets(bot)
+    svc = cog.service
+
+    await svc.hydrate_open_channels()
+    assert svc.is_open_ticket_channel(9001) is False
+
+    # Open ticket -> added immediately
+    reserved = await svc.reserve_ticket(1, 100, "support")
+    opened = await svc.finalize_ticket(1, reserved.ticket_number, 9001)
+    assert opened.status == "OPEN"
+    assert svc.is_open_ticket_channel(9001) is True
+
+    # Non-ticket message makes ZERO SQLite reads
+    svc.get_ticket_by_channel = AsyncMock(side_effect=AssertionError("unexpected DB query"))  # type: ignore[method-assign]
+    non_ticket_msg = MagicMock(
+        spec=discord.Message,
+        guild=MagicMock(spec=discord.Guild, id=1),
+        author=MagicMock(spec=discord.Member, bot=False, id=500),
+        channel=MagicMock(spec=discord.TextChannel, id=123456),
+    )
+    await cog.on_message(non_ticket_msg)
+    svc.get_ticket_by_channel.assert_not_awaited()
+
+    # Restore real lookup for stale-entry self-healing test
+    del svc.get_ticket_by_channel
+
+    # Close -> removed; reopen -> re-added; delete -> removed
+    await svc.close_ticket(1, opened.ticket_number, "done")
+    assert svc.is_open_ticket_channel(9001) is False
+    await svc.reopen_ticket(1, opened.ticket_number)
+    assert svc.is_open_ticket_channel(9001) is True
+    await svc.delete_ticket(1, opened.ticket_number)
+    assert svc.is_open_ticket_channel(9001) is False
+
+    # Seed another OPEN ticket and test restart recovery
+    r2 = await svc.reserve_ticket(2, 200, "billing")
+    t2 = await svc.finalize_ticket(2, r2.ticket_number, 9002)
+    await db.close()
+
+    # Restart simulation with fresh Database + TicketService
+    db2 = Database(db_path)
+    await db2.connect()
+    svc2 = TicketService(db2)
+    count = await svc2.hydrate_open_channels()
+    assert count == 1
+    assert svc2.is_open_ticket_channel(9002) is True
+    assert svc2.is_open_ticket_channel(9001) is False
+
+    # External close in SQLite leaves stale entry -> on_message prunes it
+    await db2.execute("UPDATE tickets SET status = 'CLOSED' WHERE guild_id = 2 AND ticket_number = ?", (t2.ticket_number,))
+    bot.db = db2  # type: ignore[attr-defined]
+    cog2 = Tickets(bot)
+    cog2.service = svc2
+    stale_msg = MagicMock(
+        spec=discord.Message,
+        guild=MagicMock(spec=discord.Guild, id=2),
+        author=MagicMock(spec=discord.Member, bot=False, id=501),
+        channel=MagicMock(spec=discord.TextChannel, id=9002),
+    )
+    await cog2.on_message(stale_msg)
+    assert svc2.is_open_ticket_channel(9002) is False
+
+    await db2.close()
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_ticket_hydration_failure_fallback_and_concurrency(tmp_path: Path) -> None:
+    # 1. Unconnected DB failure falls back safely to SQLite lookups (returns True)
+    closed_db = Database(tmp_path / "unconnected.db")
+    svc_fail = TicketService(closed_db)
+    assert await svc_fail.hydrate_open_channels() == 0
+    assert svc_fail.is_open_ticket_channel(123) is True
+
+    # 2. Concurrent open/close across multiple guilds keeps set exact
+    db = Database(tmp_path / "tickets_concurrent.db")
+    await db.connect()
+    await db.initialize()
+    svc = TicketService(db)
+    await svc.hydrate_open_channels()
+
+    async def _open_one(idx: int) -> tuple[int, int, int]:
+        gid = (idx % 3) + 1
+        res = await svc.reserve_ticket(gid, 1000 + idx, "general")
+        t = await svc.finalize_ticket(gid, res.ticket_number, 5000 + idx)
+        return gid, t.ticket_number, 5000 + idx
+
+    opened = await asyncio.gather(*(_open_one(i) for i in range(9)))
+    assert len(svc._open_ticket_channels) == 9
+
+    # Close even-indexed tickets concurrently
+    to_close = opened[::2]
+    await asyncio.gather(*(svc.close_ticket(g, num, "closed") for g, num, _ in to_close))
+    expected_open = {ch for _, _, ch in opened[1::2]}
+    assert svc._open_ticket_channels == expected_open
+
+    await db.close()
