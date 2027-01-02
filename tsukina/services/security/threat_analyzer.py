@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 _SEVERITY_WEIGHTS: dict[str, int] = {
@@ -10,6 +11,17 @@ _SEVERITY_WEIGHTS: dict[str, int] = {
     "high": 75,
     "critical": 95,
 }
+
+
+def _safe_confidence(value: object) -> float:
+    """Clamp confidence to [0.0, 1.0], failing closed to 0.0 on invalid or non-finite inputs."""
+    try:
+        num = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(num):
+        return 0.0
+    return max(0.0, min(1.0, num))
 
 
 @dataclass(frozen=True)
@@ -44,14 +56,20 @@ class ThreatAnalyzer:
         exact_target_match: bool,
     ) -> float:
         """Estimate confidence that an audit-log entry caused the observed event."""
-        if audit_entry_age_seconds is None or audit_entry_age_seconds < 0:
+        if audit_entry_age_seconds is None:
+            return 0.0
+        try:
+            age = float(audit_entry_age_seconds)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(age) or age < 0:
             return 0.0
         base = 0.9 if exact_target_match else 0.5
-        if audit_entry_age_seconds <= 3.0:
+        if age <= 3.0:
             return base
-        if audit_entry_age_seconds <= 10.0:
+        if age <= 10.0:
             return round(base * 0.85, 2)
-        if audit_entry_age_seconds <= 30.0:
+        if age <= 30.0:
             return round(base * 0.6, 2)
         return round(base * 0.3, 2)
 
@@ -65,14 +83,26 @@ class ThreatAnalyzer:
         threshold: int = 1,
         reasons: tuple[str, ...] = (),
     ) -> ThreatAssessment:
-        base = _SEVERITY_WEIGHTS.get(base_severity.lower(), 45)
-        ratio_bonus = min(20, max(0, (burst_count - threshold) * 5))
-        clamped_conf = max(0.0, min(1.0, float(confidence)))
+        norm_sev = str(base_severity or "").strip().lower()
+        unknown_severity = norm_sev not in _SEVERITY_WEIGHTS
+        base = _SEVERITY_WEIGHTS.get(norm_sev, 0)
+
+        try:
+            safe_burst = max(0, int(burst_count))
+        except (TypeError, ValueError):
+            safe_burst = 0
+        try:
+            safe_threshold = max(1, int(threshold))
+        except (TypeError, ValueError):
+            safe_threshold = 1
+
+        ratio_bonus = 0 if unknown_severity else min(20, max(0, (safe_burst - safe_threshold) * 5))
+        clamped_conf = _safe_confidence(confidence)
         score = max(0, min(100, base + ratio_bonus))
         severity = self.score_to_severity(score)
 
-        # Conservative action selection: never auto-punish on low attribution confidence.
-        if clamped_conf < 0.6:
+        # Fail safe: unknown severities or low attribution confidence never auto-punish.
+        if unknown_severity or clamped_conf < 0.6:
             action = "log"
         elif severity == "critical":
             action = "ban"
@@ -83,11 +113,12 @@ class ThreatAnalyzer:
         else:
             action = "warn"
 
+        safe_reasons = reasons if not unknown_severity else (*reasons, f"unknown_severity:{norm_sev}")
         return ThreatAssessment(
             module=module,
             score=score,
             severity=severity,
             confidence=clamped_conf,
             recommended_action=action,
-            reasons=reasons,
+            reasons=safe_reasons,
         )

@@ -14,6 +14,13 @@ DANGEROUS_PERMISSIONS: tuple[str, ...] = (
     "manage_webhooks",
 )
 
+ACTION_REQUIRED_PERMISSIONS: dict[str, tuple[str, ...]] = {
+    "warn": (),
+    "timeout": ("moderate_members",),
+    "kick": ("kick_members",),
+    "ban": ("ban_members",),
+}
+
 
 class PermissionService:
     """Inspects bot capabilities, role hierarchy, and newly granted dangerous permissions."""
@@ -32,7 +39,10 @@ class PermissionService:
 
     @staticmethod
     def can_bot_act_on_member(guild: discord.Guild, target: discord.Member) -> tuple[bool, str]:
-        """Verify the bot outranks the target and is not acting on itself or the guild owner."""
+        """Verify guild match, bot outranks target, and target is not the bot or guild owner."""
+        target_guild = getattr(target, "guild", None)
+        if target_guild is not None and getattr(target_guild, "id", None) != guild.id:
+            return False, "Target member does not belong to this guild."
         bot_member = getattr(guild, "me", None)
         if bot_member is None:
             return False, "Bot member is unavailable in guild cache."
@@ -51,4 +61,27 @@ class PermissionService:
         if bot_member is None:
             return list(required)
         perms = bot_member.guild_permissions
+        if getattr(perms, "administrator", False):
+            return []
         return [name for name in required if not getattr(perms, name, False)]
+
+    @classmethod
+    def can_bot_execute_action(
+        cls,
+        guild: discord.Guild,
+        target: discord.Member,
+        action: str,
+    ) -> tuple[bool, str]:
+        """Verify both role hierarchy and required guild permissions for an enforcement action."""
+        norm = action.strip().lower()
+        if norm not in ACTION_REQUIRED_PERMISSIONS:
+            return False, f"Unsupported enforcement action `{action}`."
+        allowed, reason = cls.can_bot_act_on_member(guild, target)
+        if not allowed:
+            return False, reason
+        required = ACTION_REQUIRED_PERMISSIONS[norm]
+        if required:
+            missing = cls.missing_bot_permissions(guild, required)
+            if missing:
+                return False, f"Bot is missing required permission(s): {', '.join(missing)}."
+        return True, ""

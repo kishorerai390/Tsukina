@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -319,6 +321,23 @@ class SecurityRepository:
             raise ValueError(f"Invalid whitelist target type `{target_type}`. Valid: {valid}")
         return norm
 
+    @classmethod
+    def _normalize_whitelist_target(cls, target_type: str, target_id: str | int) -> tuple[str, str]:
+        norm_type = cls._validate_whitelist_type(target_type)
+        raw_id = str(target_id).strip().lower()
+        if not raw_id:
+            raise ValueError("Whitelist target_id cannot be empty.")
+        if norm_type == "domain":
+            norm_id = raw_id.strip(".")
+            if not norm_id or len(norm_id) > 253 or not re.fullmatch(r"[a-z0-9.-]+", norm_id):
+                raise ValueError(f"Invalid domain `{target_id}`.")
+            if ".." in norm_id:
+                raise ValueError(f"Invalid domain `{target_id}`.")
+            return norm_type, norm_id
+        if not raw_id.isdigit() or int(raw_id) <= 0:
+            raise ValueError(f"Invalid `{norm_type}` ID `{target_id}`. Expected a positive integer ID.")
+        return norm_type, raw_id
+
     async def add_whitelist(
         self,
         guild_id: int,
@@ -328,10 +347,7 @@ class SecurityRepository:
         added_by: int | None = None,
         reason: str = "",
     ) -> WhitelistEntry:
-        norm_type = self._validate_whitelist_type(target_type)
-        norm_id = str(target_id).strip().lower()
-        if not norm_id:
-            raise ValueError("Whitelist target_id cannot be empty.")
+        norm_type, norm_id = self._normalize_whitelist_target(target_type, target_id)
         clean_reason = reason.strip()[:300]
         if self.db.connection is None:
             raise RuntimeError("Database is not connected.")
@@ -368,8 +384,7 @@ class SecurityRepository:
         target_type: str,
         target_id: str | int,
     ) -> bool:
-        norm_type = self._validate_whitelist_type(target_type)
-        norm_id = str(target_id).strip().lower()
+        norm_type, norm_id = self._normalize_whitelist_target(target_type, target_id)
         if self.db.connection is None:
             raise RuntimeError("Database is not connected.")
         async with self.db._lock:
@@ -395,8 +410,7 @@ class SecurityRepository:
         target_type: str,
         target_id: str | int,
     ) -> bool:
-        norm_type = self._validate_whitelist_type(target_type)
-        norm_id = str(target_id).strip().lower()
+        norm_type, norm_id = self._normalize_whitelist_target(target_type, target_id)
         row = await self.db.fetchone(
             """
             SELECT 1 FROM security_whitelist
@@ -463,7 +477,8 @@ class SecurityRepository:
         norm_sev = severity.strip().lower()
         if norm_sev not in SEVERITY_LEVELS:
             raise ValueError(f"Invalid severity `{severity}`. Valid: {', '.join(sorted(SEVERITY_LEVELS))}")
-        clamped_conf = max(0.0, min(1.0, float(confidence)))
+        raw_conf = float(confidence)
+        clamped_conf = max(0.0, min(1.0, raw_conf)) if math.isfinite(raw_conf) else 0.0
         details_payload = json.dumps(details or {}, separators=(",", ":"), sort_keys=True)
         if self.db.connection is None:
             raise RuntimeError("Database is not connected.")
@@ -551,6 +566,8 @@ class SecurityRepository:
         norm_type = indicator_type.strip().lower()
         norm_val = value.strip().lower()
         norm_sev = severity.strip().lower()
+        if guild_id < 0:
+            raise ValueError("Indicator guild_id must be >= 0 (0 for global indicators).")
         if not norm_type or not norm_val:
             raise ValueError("Indicator type and value cannot be empty.")
         if norm_sev not in SEVERITY_LEVELS:

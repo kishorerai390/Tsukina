@@ -353,3 +353,168 @@ async def test_security_cog_loads_with_all_extensions_and_stays_under_slash_limi
             if key not in saved_modules:
                 del sys.modules[key]
         sys.modules.update(saved_modules)
+
+
+@pytest.mark.asyncio
+async def test_threat_analyzer_nan_inf_and_unknown_severity_fail_safe() -> None:
+    analyzer = ThreatAnalyzer()
+
+    for bad_conf in (float("nan"), float("inf"), float("-inf"), -5.0, "not-a-number"):
+        res = analyzer.assess(
+            module="antinuke",
+            base_severity="critical",
+            confidence=bad_conf,  # type: ignore[arg-type]
+            burst_count=10,
+            threshold=2,
+        )
+        assert res.confidence == 0.0
+        assert res.recommended_action == "log"
+
+    unknown = analyzer.assess(
+        module="antinuke",
+        base_severity="apocalyptic",
+        confidence=0.99,
+        burst_count=10,
+        threshold=1,
+    )
+    assert unknown.score == 0
+    assert unknown.severity == "low"
+    assert unknown.recommended_action == "log"
+    assert any("unknown_severity" in r for r in unknown.reasons)
+
+    assert analyzer.attribution_confidence(audit_entry_age_seconds=float("nan"), exact_target_match=True) == 0.0
+    assert analyzer.attribution_confidence(audit_entry_age_seconds=-1.0, exact_target_match=True) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_response_engine_hardening_scenarios(tmp_path: Path) -> None:
+    clock = [10.0]
+    db = Database(tmp_path / "sec_resp_hard.db")
+    await db.connect()
+    await db.initialize()
+    bot = commands.Bot(command_prefix="!", intents=discord.Intents.default(), help_command=None)
+    bot.db = db  # type: ignore[attr-defined]
+
+    repo = SecurityRepository(db)
+    whitelist = WhitelistService(repo)
+    incidents = IncidentService(repo)
+    notifications = SecurityNotificationService(bot, repo)
+    audit = SecurityAuditService(db, incidents, notifications)
+    analyzer = ThreatAnalyzer()
+    mod = ModerationService(db)
+    engine = ResponseEngine(mod, whitelist, audit, dedup_ttl=10.0, now_fn=lambda: clock[0])
+
+    guild = _make_guild(1, owner_id=999)
+    await repo.update_config(1, enabled=True)
+
+    critical = analyzer.assess(module="antinuke", base_severity="critical", confidence=0.95, burst_count=3, threshold=2)
+    warn_threat = analyzer.assess(module="antispam", base_severity="low", confidence=0.9, burst_count=1, threshold=1)
+    assert warn_threat.recommended_action == "warn"
+
+    # 1. Missing actor attribution must never record an executed punishment
+    assert await engine.respond(guild, critical, actor=None, target_id=111) == "log"
+    recent = await incidents.list_recent(1, limit=1)
+    assert recent[0].action_taken == "log"
+    assert "missing_actor_attribution" in recent[0].details["reasons"]
+
+    # 2. Bot missing required permission downgrades to log (no ban, no case)
+    guild.me.guild_permissions = discord.Permissions(send_messages=True)
+    attacker = _make_member(42, top_role=5)
+    attacker.guild = guild
+    assert await engine.respond(guild, critical, actor=attacker) == "log"
+    attacker.ban.assert_not_awaited()
+    assert await db.fetchone("SELECT 1 FROM moderation_cases WHERE guild_id = 1 AND target_id = 42") is None
+
+    # 3. Cross-guild member rejected
+    guild.me.guild_permissions = discord.Permissions(administrator=True)
+    foreign_member = _make_member(43, top_role=5)
+    foreign_member.guild = _make_guild(2)
+    assert await engine.respond(guild, critical, actor=foreign_member) == "log"
+    foreign_member.ban.assert_not_awaited()
+
+    # 4. Discord Forbidden during enforcement records fallback "log" and creates no case
+    attacker.ban = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "Missing Perms"))
+    assert await engine.respond(guild, critical, actor=attacker) == "log"
+    assert await db.fetchone("SELECT 1 FROM moderation_cases WHERE guild_id = 1 AND target_id = 42") is None
+
+    # 5. Successful enforcement + duplicate suppression within dedup_ttl
+    attacker.ban = AsyncMock()
+    assert await engine.respond(guild, critical, actor=attacker, target_id=777) == "ban"
+    assert attacker.ban.await_count == 1
+    assert await engine.respond(guild, critical, actor=attacker, target_id=777) == "log_duplicate"
+    assert attacker.ban.await_count == 1
+
+    # 6. Warn action persists moderation case when succeeding
+    warned = _make_member(44, top_role=5)
+    warned.guild = guild
+    assert await engine.respond(guild, warn_threat, actor=warned) == "warn"
+    case_row = await db.fetchone("SELECT action FROM moderation_cases WHERE guild_id = 1 AND target_id = 44")
+    assert case_row is not None and case_row["action"] == "warn"
+
+    # 7. Audit persistence failure does NOT mask an already-executed enforcement
+    real_log_incident = audit.log_incident
+    audit.log_incident = AsyncMock(side_effect=RuntimeError("audit DB down"))  # type: ignore[method-assign]
+    attacker2 = _make_member(45, top_role=5)
+    attacker2.guild = guild
+    assert await engine.respond(guild, critical, actor=attacker2) == "ban"
+    attacker2.ban.assert_awaited_once()
+    audit.log_incident = real_log_incident  # type: ignore[method-assign]
+
+    # 8. Cancellation during enforcement propagates CancelledError cleanly
+    attacker3 = _make_member(46, top_role=5)
+    attacker3.guild = guild
+    attacker3.ban = AsyncMock(side_effect=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await engine.respond(guild, critical, actor=attacker3)
+
+    # 9. Notification failure does not crash audit/security operations
+    bad_ch = MagicMock(spec=discord.TextChannel, id=888)
+    bad_ch.permissions_for = MagicMock(return_value=discord.Permissions(send_messages=True, embed_links=True))
+    bad_ch.send = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500, reason="Error"), "Boom"))
+    guild.get_channel.return_value = bad_ch
+    await repo.update_config(1, alert_channel_id=888)
+    assert await notifications.notify_incident(guild, (await incidents.list_recent(1, limit=1))[0]) is False
+
+    await db.close()
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_security_repository_validation_malformed_json_and_concurrency(tmp_path: Path) -> None:
+    db = Database(tmp_path / "sec_val.db")
+    await db.connect()
+    await db.initialize()
+    repo = SecurityRepository(db)
+
+    # Invalid whitelist IDs and domains rejected
+    with pytest.raises(ValueError, match="positive integer ID"):
+        await repo.add_whitelist(1, "user", "not-an-id")
+    with pytest.raises(ValueError, match="Invalid domain"):
+        await repo.add_whitelist(1, "domain", "https://evil.com/path")
+    with pytest.raises(ValueError, match="Invalid domain"):
+        await repo.add_whitelist(1, "domain", "bad..example.com")
+    with pytest.raises(ValueError, match="Invalid severity"):
+        await repo.create_incident(1, module="antinuke", severity="extreme")
+    with pytest.raises(ValueError, match="guild_id must be >= 0"):
+        await repo.add_indicator(-1, "domain", "evil.example")
+
+    # Non-finite confidence clamped to 0.0 (never 1.0)
+    inc = await repo.create_incident(1, module="antinuke", severity="high", confidence=float("nan"))
+    assert inc.confidence == 0.0
+
+    # Malformed options_json fails safely to {}
+    await db.execute(
+        "INSERT INTO security_configs (guild_id, enabled, options_json) VALUES (?, 1, ?)",
+        (55, "{not valid json"),
+    )
+    cfg = await repo.get_config(55)
+    assert cfg.enabled is True
+    assert cfg.options == {}
+
+    # Concurrent updates across guilds preserve isolation and cache coherence
+    await asyncio.gather(*(repo.set_module_enabled(g, "antiraid", True) for g in range(10, 20)))
+    for g in range(10, 20):
+        assert (await repo.get_config(g)).get_module_flag("antiraid") is True
+    assert (await repo.get_config(999)).get_module_flag("antiraid") is False
+
+    await db.close()
