@@ -64,70 +64,6 @@ async def test_award_xp_cooldown_antispam_concurrency_and_isolation(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_cooldown_and_duplicate_protection_deterministic(tmp_path: Path) -> None:
-    db = Database(tmp_path / "leveling_det.db")
-    await db.connect()
-    await db.initialize()
-
-    clock = [1000.0]
-    svc = LevelingService(db, max_cache_entries=2, now_fn=lambda: clock[0])
-    await svc.update_config(1, enabled=True, min_xp=20, max_xp=20, cooldown_seconds=60)
-    await svc.update_config(2, enabled=True, min_xp=20, max_xp=20, cooldown_seconds=60)
-
-    # 1. First eligible message awards XP
-    r1 = await svc.award_xp(1, 10, content="Hello world")
-    assert r1.awarded is True
-    assert r1.total_xp == 20
-
-    # 2. Immediate second different message blocked by cooldown
-    clock[0] = 1005.0
-    r2 = await svc.award_xp(1, 10, content="Different message")
-    assert r2.awarded is False
-    assert r2.total_xp == 20
-
-    # 3. Cooldown expiration allows a new, different message
-    clock[0] = 1060.0
-    r3 = await svc.award_xp(1, 10, content="Another message")
-    assert r3.awarded is True
-    assert r3.total_xp == 40
-
-    # 4. Identical message blocked after cooldown expiration
-    clock[0] = 1125.0
-    r4 = await svc.award_xp(1, 10, content="Another message")
-    assert r4.awarded is False
-
-    # 5. Normalized duplicate content (case and whitespace variations)
-    r5 = await svc.award_xp(1, 10, content="  ANOTHER   message  ")
-    assert r5.awarded is False
-
-    # 6. Different users and different guilds remain isolated
-    r_other_user = await svc.award_xp(1, 20, content="Another message")
-    r_other_guild = await svc.award_xp(2, 10, content="Another message")
-    assert r_other_user.awarded is True
-    assert r_other_guild.awarded is True
-
-    # 7. Concurrent message processing cannot bypass cooldown
-    clock[0] = 1200.0
-    concurrent_results = await asyncio.gather(
-        svc.award_xp(1, 30, content="Concurrent A"),
-        svc.award_xp(1, 30, content="Concurrent B"),
-        svc.award_xp(1, 30, content="Concurrent C"),
-    )
-    assert sum(1 for res in concurrent_results if res.awarded) == 1
-
-    # 8. LRU cache eviction does not break cooldown enforcement
-    clock[0] = 1210.0
-    # (1, 10) was evicted when (1, 20), (2, 10), (1, 30) were added (max_cache_entries=2)
-    # Cooldown for (1, 30) is still enforced in SQLite even if evicted
-    await svc.award_xp(1, 40, content="Evict A")
-    await svc.award_xp(1, 50, content="Evict B")
-    r_after_evict = await svc.award_xp(1, 30, content="Post-evict message")
-    assert r_after_evict.awarded is False
-
-    await db.close()
-
-
-@pytest.mark.asyncio
 async def test_rank_leaderboard_admin_xp_and_rewards(tmp_path: Path) -> None:
     db = Database(tmp_path / "lvl_admin.db")
     await db.connect()
@@ -154,70 +90,6 @@ async def test_rank_leaderboard_admin_xp_and_rewards(tmp_path: Path) -> None:
 
     await svc.reset_xp(1, 10)
     assert (await svc.get_rank(1, 10)).xp == 0
-
-    await db.close()
-
-
-@pytest.mark.asyncio
-async def test_cooldown_and_duplicate_protection_deterministic(tmp_path: Path) -> None:
-    db = Database(tmp_path / "leveling_det.db")
-    await db.connect()
-    await db.initialize()
-
-    clock = [1000.0]
-    svc = LevelingService(db, max_cache_entries=2, now_fn=lambda: clock[0])
-    await svc.update_config(1, enabled=True, min_xp=20, max_xp=20, cooldown_seconds=60)
-    await svc.update_config(2, enabled=True, min_xp=20, max_xp=20, cooldown_seconds=60)
-
-    # 1. First eligible message awards XP
-    r1 = await svc.award_xp(1, 10, content="Hello world")
-    assert r1.awarded is True
-    assert r1.total_xp == 20
-
-    # 2. Immediate second different message blocked by cooldown
-    clock[0] = 1005.0
-    r2 = await svc.award_xp(1, 10, content="Different message")
-    assert r2.awarded is False
-    assert r2.total_xp == 20
-
-    # 3. Cooldown expiration allows a new, different message
-    clock[0] = 1060.0
-    r3 = await svc.award_xp(1, 10, content="Another message")
-    assert r3.awarded is True
-    assert r3.total_xp == 40
-
-    # 4. Identical message blocked after cooldown expiration
-    clock[0] = 1125.0
-    r4 = await svc.award_xp(1, 10, content="Another message")
-    assert r4.awarded is False
-
-    # 5. Normalized duplicate content (case and whitespace variations)
-    r5 = await svc.award_xp(1, 10, content="  ANOTHER   message  ")
-    assert r5.awarded is False
-
-    # 6. Different users and different guilds remain isolated
-    r_other_user = await svc.award_xp(1, 20, content="Another message")
-    r_other_guild = await svc.award_xp(2, 10, content="Another message")
-    assert r_other_user.awarded is True
-    assert r_other_guild.awarded is True
-
-    # 7. Concurrent message processing cannot bypass cooldown
-    clock[0] = 1200.0
-    concurrent_results = await asyncio.gather(
-        svc.award_xp(1, 30, content="Concurrent A"),
-        svc.award_xp(1, 30, content="Concurrent B"),
-        svc.award_xp(1, 30, content="Concurrent C"),
-    )
-    assert sum(1 for res in concurrent_results if res.awarded) == 1
-
-    # 8. LRU cache eviction does not break cooldown enforcement
-    clock[0] = 1210.0
-    # (1, 10) was evicted when (1, 20), (2, 10), (1, 30) were added (max_cache_entries=2)
-    # Cooldown for (1, 30) is still enforced in SQLite even if evicted
-    await svc.award_xp(1, 40, content="Evict A")
-    await svc.award_xp(1, 50, content="Evict B")
-    r_after_evict = await svc.award_xp(1, 30, content="Post-evict message")
-    assert r_after_evict.awarded is False
 
     await db.close()
 
@@ -349,9 +221,6 @@ async def test_cooldown_and_duplicate_protection_deterministic(tmp_path: Path) -
     await db.close()
 
 
-    await bot.close()
-
-
 @pytest.mark.asyncio
 async def test_leveling_admin_commands_and_role_rewards(tmp_path: Path) -> None:
     from unittest.mock import AsyncMock, MagicMock
@@ -416,73 +285,6 @@ async def test_leveling_admin_commands_and_role_rewards(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cooldown_and_duplicate_protection_deterministic(tmp_path: Path) -> None:
-    db = Database(tmp_path / "leveling_det.db")
-    await db.connect()
-    await db.initialize()
-
-    clock = [1000.0]
-    svc = LevelingService(db, max_cache_entries=2, now_fn=lambda: clock[0])
-    await svc.update_config(1, enabled=True, min_xp=20, max_xp=20, cooldown_seconds=60)
-    await svc.update_config(2, enabled=True, min_xp=20, max_xp=20, cooldown_seconds=60)
-
-    # 1. First eligible message awards XP
-    r1 = await svc.award_xp(1, 10, content="Hello world")
-    assert r1.awarded is True
-    assert r1.total_xp == 20
-
-    # 2. Immediate second different message blocked by cooldown
-    clock[0] = 1005.0
-    r2 = await svc.award_xp(1, 10, content="Different message")
-    assert r2.awarded is False
-    assert r2.total_xp == 20
-
-    # 3. Cooldown expiration allows a new, different message
-    clock[0] = 1060.0
-    r3 = await svc.award_xp(1, 10, content="Another message")
-    assert r3.awarded is True
-    assert r3.total_xp == 40
-
-    # 4. Identical message blocked after cooldown expiration
-    clock[0] = 1125.0
-    r4 = await svc.award_xp(1, 10, content="Another message")
-    assert r4.awarded is False
-
-    # 5. Normalized duplicate content (case and whitespace variations)
-    r5 = await svc.award_xp(1, 10, content="  ANOTHER   message  ")
-    assert r5.awarded is False
-
-    # 6. Different users and different guilds remain isolated
-    r_other_user = await svc.award_xp(1, 20, content="Another message")
-    r_other_guild = await svc.award_xp(2, 10, content="Another message")
-    assert r_other_user.awarded is True
-    assert r_other_guild.awarded is True
-
-    # 7. Concurrent message processing cannot bypass cooldown
-    clock[0] = 1200.0
-    concurrent_results = await asyncio.gather(
-        svc.award_xp(1, 30, content="Concurrent A"),
-        svc.award_xp(1, 30, content="Concurrent B"),
-        svc.award_xp(1, 30, content="Concurrent C"),
-    )
-    assert sum(1 for res in concurrent_results if res.awarded) == 1
-
-    # 8. LRU cache eviction does not break cooldown enforcement
-    clock[0] = 1210.0
-    # (1, 10) was evicted when (1, 20), (2, 10), (1, 30) were added (max_cache_entries=2)
-    # Cooldown for (1, 30) is still enforced in SQLite even if evicted
-    await svc.award_xp(1, 40, content="Evict A")
-    await svc.award_xp(1, 50, content="Evict B")
-    r_after_evict = await svc.award_xp(1, 30, content="Post-evict message")
-    assert r_after_evict.awarded is False
-
-    await db.close()
-
-
-    await bot.close()
-
-
-@pytest.mark.asyncio
 async def test_recent_messages_lru_eviction_and_capacity(tmp_path: Path) -> None:
     db = Database(tmp_path / "lvl_lru.db")
     await db.connect()
@@ -501,70 +303,6 @@ async def test_recent_messages_lru_eviction_and_capacity(tmp_path: Path) -> None
     assert (1, 10) in svc._recent_messages
     assert (1, 11) not in svc._recent_messages
     assert (1, 12) in svc._recent_messages
-
-    await db.close()
-
-
-@pytest.mark.asyncio
-async def test_cooldown_and_duplicate_protection_deterministic(tmp_path: Path) -> None:
-    db = Database(tmp_path / "leveling_det.db")
-    await db.connect()
-    await db.initialize()
-
-    clock = [1000.0]
-    svc = LevelingService(db, max_cache_entries=2, now_fn=lambda: clock[0])
-    await svc.update_config(1, enabled=True, min_xp=20, max_xp=20, cooldown_seconds=60)
-    await svc.update_config(2, enabled=True, min_xp=20, max_xp=20, cooldown_seconds=60)
-
-    # 1. First eligible message awards XP
-    r1 = await svc.award_xp(1, 10, content="Hello world")
-    assert r1.awarded is True
-    assert r1.total_xp == 20
-
-    # 2. Immediate second different message blocked by cooldown
-    clock[0] = 1005.0
-    r2 = await svc.award_xp(1, 10, content="Different message")
-    assert r2.awarded is False
-    assert r2.total_xp == 20
-
-    # 3. Cooldown expiration allows a new, different message
-    clock[0] = 1060.0
-    r3 = await svc.award_xp(1, 10, content="Another message")
-    assert r3.awarded is True
-    assert r3.total_xp == 40
-
-    # 4. Identical message blocked after cooldown expiration
-    clock[0] = 1125.0
-    r4 = await svc.award_xp(1, 10, content="Another message")
-    assert r4.awarded is False
-
-    # 5. Normalized duplicate content (case and whitespace variations)
-    r5 = await svc.award_xp(1, 10, content="  ANOTHER   message  ")
-    assert r5.awarded is False
-
-    # 6. Different users and different guilds remain isolated
-    r_other_user = await svc.award_xp(1, 20, content="Another message")
-    r_other_guild = await svc.award_xp(2, 10, content="Another message")
-    assert r_other_user.awarded is True
-    assert r_other_guild.awarded is True
-
-    # 7. Concurrent message processing cannot bypass cooldown
-    clock[0] = 1200.0
-    concurrent_results = await asyncio.gather(
-        svc.award_xp(1, 30, content="Concurrent A"),
-        svc.award_xp(1, 30, content="Concurrent B"),
-        svc.award_xp(1, 30, content="Concurrent C"),
-    )
-    assert sum(1 for res in concurrent_results if res.awarded) == 1
-
-    # 8. LRU cache eviction does not break cooldown enforcement
-    clock[0] = 1210.0
-    # (1, 10) was evicted when (1, 20), (2, 10), (1, 30) were added (max_cache_entries=2)
-    # Cooldown for (1, 30) is still enforced in SQLite even if evicted
-    await svc.award_xp(1, 40, content="Evict A")
-    await svc.award_xp(1, 50, content="Evict B")
-    r_after_evict = await svc.award_xp(1, 30, content="Post-evict message")
-    assert r_after_evict.awarded is False
 
     await db.close()
 
@@ -598,3 +336,240 @@ def test_xp_progress_bar_formatting() -> None:
     assert len(bar) == 10
     assert 0 <= pct <= 100
     assert rem >= 0
+
+
+@pytest.mark.asyncio
+async def test_leveling_write_rollback_and_atomic_rank(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    db = Database(tmp_path / "leveling_rollback.db")
+    await db.connect()
+    await db.initialize()
+    svc = LevelingService(db)
+    await svc.update_config(1, enabled=True, min_xp=20, max_xp=20, cooldown_seconds=0)
+
+    # Seed baseline XP
+    old_lvl, rank = await svc.add_xp_with_previous(1, 10, 120)
+    assert old_lvl == 0
+    assert rank.xp == 120
+    assert rank.level == 1
+    assert rank.rank == 1
+
+    # Simulate commit failure inside award_xp -> rollback must run before lock release
+    assert db.connection is not None
+    orig_commit = db.connection.commit
+    rollback_called = False
+    orig_rollback = db.connection.rollback
+
+    async def failing_commit():
+        raise RuntimeError("simulated commit failure")
+
+    async def tracking_rollback():
+        nonlocal rollback_called
+        rollback_called = True
+        await orig_rollback()
+
+    db.connection.commit = failing_commit  # type: ignore[method-assign]
+    db.connection.rollback = tracking_rollback  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="simulated commit failure"):
+        await svc.award_xp(1, 10, content="must rollback")
+
+    assert rollback_called is True
+    assert not db._lock.locked()
+
+    # Restore real commit/rollback and verify failed XP & spam entry were NOT persisted
+    db.connection.commit = orig_commit  # type: ignore[method-assign]
+    db.connection.rollback = orig_rollback  # type: ignore[method-assign]
+
+    after_fail = await svc.get_rank(1, 10)
+    assert after_fail.xp == 120
+    retry = await svc.award_xp(1, 10, content="must rollback")
+    assert retry.awarded is True
+    assert retry.total_xp == 140
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_leaderboard_sql_pagination_and_reset_clears_recent_cache(tmp_path: Path) -> None:
+    db = Database(tmp_path / "leveling_page_reset.db")
+    await db.connect()
+    await db.initialize()
+    svc = LevelingService(db)
+    await svc.update_config(1, enabled=True, min_xp=10, max_xp=10, cooldown_seconds=0)
+
+    # Seed 15 users with strictly decreasing XP (user 1 highest -> 150, user 15 lowest -> 10)
+    for uid in range(1, 16):
+        await svc.add_xp(1, uid, (16 - uid) * 10)
+
+    page1 = await svc.get_leaderboard(1, limit=5, offset=0)
+    page2 = await svc.get_leaderboard(1, limit=5, offset=5)
+    page3 = await svc.get_leaderboard(1, limit=5, offset=10)
+    empty = await svc.get_leaderboard(1, limit=5, offset=15)
+
+    assert [r.user_id for r in page1] == [1, 2, 3, 4, 5]
+    assert [r.rank for r in page1] == [1, 2, 3, 4, 5]
+    assert [r.user_id for r in page2] == [6, 7, 8, 9, 10]
+    assert [r.rank for r in page2] == [6, 7, 8, 9, 10]
+    assert [r.user_id for r in page3] == [11, 12, 13, 14, 15]
+    assert [r.rank for r in page3] == [11, 12, 13, 14, 15]
+    assert empty == []
+
+    with pytest.raises(ValueError, match="limit"):
+        await svc.get_leaderboard(1, limit=0)
+    with pytest.raises(ValueError, match="offset"):
+        await svc.get_leaderboard(1, offset=-1)
+
+    # Duplicate content blocked before reset, allowed immediately after user reset
+    first = await svc.award_xp(1, 99, content="same text")
+    dup = await svc.award_xp(1, 99, content="same text")
+    assert first.awarded is True
+    assert dup.awarded is False
+
+    await svc.reset_xp(1, 99)
+    after_reset = await svc.award_xp(1, 99, content="same text")
+    assert after_reset.awarded is True
+
+    # Guild-wide reset clears all guild entries from _recent_messages
+    await svc.award_xp(1, 100, content="guild msg")
+    await svc.reset_xp(1)
+    after_guild_reset = await svc.award_xp(1, 100, content="guild msg")
+    assert after_guild_reset.awarded is True
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_award_xp_burst_no_duplicate_awards(tmp_path: Path) -> None:
+    import asyncio
+
+    db = Database(tmp_path / "leveling_burst.db")
+    await db.connect()
+    await db.initialize()
+    svc = LevelingService(db, now_fn=lambda: 1000.0)
+    await svc.update_config(1, enabled=True, min_xp=25, max_xp=25, cooldown_seconds=60)
+
+    results = await asyncio.gather(
+        *(svc.award_xp(1, 777, content=f"unique message {i}") for i in range(15))
+    )
+    awarded = [r for r in results if r.awarded]
+    assert len(awarded) == 1
+    assert awarded[0].total_xp == 25
+
+    rank = await svc.get_rank(1, 777)
+    assert rank.xp == 25
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_safe_rollback_adjust_xp_and_remove_reward(tmp_path: Path) -> None:
+    import asyncio
+
+    db = Database(tmp_path / "leveling_cancel_rollback.db")
+    await db.connect()
+    await db.initialize()
+    svc = LevelingService(db)
+    await svc.update_config(1, enabled=True, min_xp=15, max_xp=15, cooldown_seconds=0)
+    await svc.add_xp(1, 10, 100)
+    await svc.set_reward(1, 5, 555)
+
+    assert db.connection is not None
+    orig_commit = db.connection.commit
+    orig_rollback = db.connection.rollback
+    rollback_calls = 0
+
+    async def tracking_rollback():
+        nonlocal rollback_calls
+        rollback_calls += 1
+        await orig_rollback()
+
+    db.connection.rollback = tracking_rollback  # type: ignore[method-assign]
+
+    # 1. CancelledError during award_xp rolls back and propagates
+    async def cancel_commit():
+        raise asyncio.CancelledError()
+
+    db.connection.commit = cancel_commit  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await svc.award_xp(1, 10, content="cancelled award")
+    assert rollback_calls == 1
+    assert not db._lock.locked()
+
+    # 2. RuntimeError during add_xp (_adjust_xp_atomic) rolls back and does not persist XP
+    async def fail_commit():
+        raise RuntimeError("db write failed")
+
+    db.connection.commit = fail_commit  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="db write failed"):
+        await svc.add_xp(1, 10, 50)
+    assert rollback_calls == 2
+    assert not db._lock.locked()
+
+    # 3. CancelledError during remove_xp (_adjust_xp_atomic) rolls back and propagates
+    db.connection.commit = cancel_commit  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await svc.remove_xp(1, 10, 40)
+    assert rollback_calls == 3
+    assert not db._lock.locked()
+
+    # 4. RuntimeError during remove_reward rolls back and reward remains intact
+    db.connection.commit = fail_commit  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="db write failed"):
+        await svc.remove_reward(1, 5)
+    assert rollback_calls == 4
+    assert not db._lock.locked()
+
+    # 5. CancelledError during remove_reward rolls back and propagates
+    db.connection.commit = cancel_commit  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await svc.remove_reward(1, 5)
+    assert rollback_calls == 5
+    assert not db._lock.locked()
+
+    # Restore real commit and verify zero partial changes leaked
+    db.connection.commit = orig_commit  # type: ignore[method-assign]
+    db.connection.rollback = orig_rollback  # type: ignore[method-assign]
+    assert (await svc.get_rank(1, 10)).xp == 100
+    assert await svc.list_rewards(1) == [(5, 555)]
+
+    # Subsequent valid operations succeed normally
+    assert await svc.remove_reward(1, 5) is True
+    assert await svc.list_rewards(1) == []
+    updated = await svc.add_xp(1, 10, 50)
+    assert updated.xp == 150
+
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_multi_user_and_guild_isolation(tmp_path: Path) -> None:
+    import asyncio
+
+    db = Database(tmp_path / "leveling_multi_guild.db")
+    await db.connect()
+    await db.initialize()
+    svc = LevelingService(db, now_fn=lambda: 2000.0)
+
+    guilds = (101, 102, 103)
+    users = (1, 2, 3, 4)
+    for gid in guilds:
+        await svc.update_config(gid, enabled=True, min_xp=10 * (gid - 100), max_xp=10 * (gid - 100), cooldown_seconds=60)
+
+    tasks = [
+        svc.award_xp(gid, uid, content=f"msg-{gid}-{uid}-{attempt}")
+        for gid in guilds
+        for uid in users
+        for attempt in range(5)
+    ]
+    results = await asyncio.gather(*tasks)
+    assert sum(1 for r in results if r.awarded) == len(guilds) * len(users)
+
+    for gid in guilds:
+        expected_xp = 10 * (gid - 100)
+        for uid in users:
+            rank = await svc.get_rank(gid, uid)
+            assert rank.xp == expected_xp
+
+    await db.close()

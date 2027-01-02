@@ -58,6 +58,7 @@ class Leveling(commands.Cog):
                 message.guild.id,
                 message.author.id,
                 content=message.content,
+                config=cfg,
             )
         except Exception:
             logger.exception("Failed to award XP (guild=%s user=%s)", message.guild.id, message.author.id)
@@ -145,9 +146,8 @@ class Leveling(commands.Cog):
             return
 
         page_size = 10
-        rows = await self.service.get_leaderboard(ctx.guild.id, limit=page * page_size)
-        start = (page - 1) * page_size
-        chunk = rows[start : start + page_size]
+        offset = (page - 1) * page_size
+        chunk = await self.service.get_leaderboard(ctx.guild.id, limit=page_size, offset=offset)
 
         if not chunk:
             await ctx.send(
@@ -330,13 +330,12 @@ class Leveling(commands.Cog):
     async def leveling_addxp(self, ctx: commands.Context, member: discord.Member, amount: int) -> None:
         assert ctx.guild is not None
         try:
-            before = await self.service.get_rank(ctx.guild.id, member.id)
-            after = await self.service.add_xp(ctx.guild.id, member.id, amount)
+            old_level, after = await self.service.add_xp_with_previous(ctx.guild.id, member.id, amount)
         except ValueError as exc:
             await ctx.send(embed=error_embed("Invalid Amount", str(exc)), ephemeral=True)
             return
-        if after.level > before.level:
-            await self.assign_level_rewards(member, before.level, after.level)
+        if after.level > old_level:
+            await self.assign_level_rewards(member, old_level, after.level)
         await ctx.send(embed=success_embed("XP Added", f"{member.mention} now has `{after.xp} XP` (Level `{after.level}`)."), ephemeral=True)
 
     @leveling.command(name="removexp", description="Remove XP from a member.")
