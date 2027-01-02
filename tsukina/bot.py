@@ -57,6 +57,7 @@ class TsukinaBot(commands.Bot):
             "tsukina.cogs.moderation",
             "tsukina.cogs.automod",
             "tsukina.cogs.logging",
+            "tsukina.cogs.security",
             "tsukina.cogs.welcome",
             "tsukina.cogs.tickets",
             "tsukina.cogs.leveling",
