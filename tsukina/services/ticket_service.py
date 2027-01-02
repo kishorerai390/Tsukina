@@ -157,8 +157,8 @@ class TicketService:
                 finally:
                     await cur.close()
                 open_ids = {int(row["channel_id"]) for row in rows if row["channel_id"] is not None}
-            self._open_ticket_channels = open_ids
-            self._open_channels_hydrated = True
+                self._open_ticket_channels = open_ids
+                self._open_channels_hydrated = True
             return len(open_ids)
         except Exception as exc:
             self._open_channels_hydrated = False
@@ -489,6 +489,15 @@ class TicketService:
             raise RuntimeError("Database is not connected.")
         clean_reason = (reason or "No reason provided.").strip()[:500]
         async with self.db._lock:
+            ch_cur = await self.db.connection.execute(
+                "SELECT channel_id FROM tickets WHERE guild_id = ? AND ticket_number = ?",
+                (guild_id, ticket_number),
+            )
+            try:
+                ch_row = await ch_cur.fetchone()
+            finally:
+                await ch_cur.close()
+            channel_id = int(ch_row["channel_id"]) if ch_row is not None and ch_row["channel_id"] is not None else None
             cur = await self.db.connection.execute(
                 """
                 UPDATE tickets
@@ -500,17 +509,8 @@ class TicketService:
             ok = cur.rowcount > 0
             await cur.close()
             await self.db.connection.commit()
-            if ok:
-                ch_cur = await self.db.connection.execute(
-                    "SELECT channel_id FROM tickets WHERE guild_id = ? AND ticket_number = ?",
-                    (guild_id, ticket_number),
-                )
-                try:
-                    ch_row = await ch_cur.fetchone()
-                finally:
-                    await ch_cur.close()
-                if ch_row is not None and ch_row["channel_id"] is not None:
-                    self._open_ticket_channels.discard(int(ch_row["channel_id"]))
+            if ok and channel_id is not None:
+                self._open_ticket_channels.discard(channel_id)
         if not ok:
             raise TicketError(f"Ticket #{ticket_number} is not OPEN.")
         ticket = await self.get_ticket(guild_id, ticket_number)
@@ -521,6 +521,15 @@ class TicketService:
         if self.db.connection is None:
             raise RuntimeError("Database is not connected.")
         async with self.db._lock:
+            ch_cur = await self.db.connection.execute(
+                "SELECT channel_id FROM tickets WHERE guild_id = ? AND ticket_number = ?",
+                (guild_id, ticket_number),
+            )
+            try:
+                ch_row = await ch_cur.fetchone()
+            finally:
+                await ch_cur.close()
+            channel_id = int(ch_row["channel_id"]) if ch_row is not None and ch_row["channel_id"] is not None else None
             cur = await self.db.connection.execute(
                 """
                 UPDATE tickets
@@ -532,17 +541,8 @@ class TicketService:
             ok = cur.rowcount > 0
             await cur.close()
             await self.db.connection.commit()
-            if ok:
-                ch_cur = await self.db.connection.execute(
-                    "SELECT channel_id FROM tickets WHERE guild_id = ? AND ticket_number = ?",
-                    (guild_id, ticket_number),
-                )
-                try:
-                    ch_row = await ch_cur.fetchone()
-                finally:
-                    await ch_cur.close()
-                if ch_row is not None and ch_row["channel_id"] is not None:
-                    self._open_ticket_channels.add(int(ch_row["channel_id"]))
+            if ok and channel_id is not None:
+                self._open_ticket_channels.add(channel_id)
         if not ok:
             raise TicketError(f"Ticket #{ticket_number} is not CLOSED.")
         ticket = await self.get_ticket(guild_id, ticket_number)
@@ -553,6 +553,15 @@ class TicketService:
         if self.db.connection is None:
             raise RuntimeError("Database is not connected.")
         async with self.db._lock:
+            ch_cur = await self.db.connection.execute(
+                "SELECT channel_id FROM tickets WHERE guild_id = ? AND ticket_number = ?",
+                (guild_id, ticket_number),
+            )
+            try:
+                ch_row = await ch_cur.fetchone()
+            finally:
+                await ch_cur.close()
+            channel_id = int(ch_row["channel_id"]) if ch_row is not None and ch_row["channel_id"] is not None else None
             cur = await self.db.connection.execute(
                 """
                 UPDATE tickets SET status = 'DELETED'
@@ -563,17 +572,8 @@ class TicketService:
             ok = cur.rowcount > 0
             await cur.close()
             await self.db.connection.commit()
-            if ok:
-                ch_cur = await self.db.connection.execute(
-                    "SELECT channel_id FROM tickets WHERE guild_id = ? AND ticket_number = ?",
-                    (guild_id, ticket_number),
-                )
-                try:
-                    ch_row = await ch_cur.fetchone()
-                finally:
-                    await ch_cur.close()
-                if ch_row is not None and ch_row["channel_id"] is not None:
-                    self._open_ticket_channels.discard(int(ch_row["channel_id"]))
+            if ok and channel_id is not None:
+                self._open_ticket_channels.discard(channel_id)
         if not ok:
             raise TicketError(f"Ticket #{ticket_number} cannot be deleted.")
         ticket = await self.get_ticket(guild_id, ticket_number)

@@ -236,3 +236,108 @@ async def test_ticket_hydration_failure_fallback_and_concurrency(tmp_path: Path)
     assert svc._open_ticket_channels == expected_open
 
     await db.close()
+
+
+@pytest.mark.asyncio
+async def test_ticket_hydrate_assigns_state_under_lock(tmp_path: Path) -> None:
+    db = Database(tmp_path / "tickets_hydrate_lock.db")
+    await db.connect()
+    await db.initialize()
+    svc = TicketService(db)
+
+    r1 = await svc.reserve_ticket(1, 100, "general")
+    await svc.finalize_ticket(1, r1.ticket_number, 7001)
+    r2 = await svc.reserve_ticket(1, 101, "general")
+
+    original_lock = db._lock
+
+    class _TrackingLock:
+        def __init__(self) -> None:
+            self.held = False
+            self.release_events: list[tuple[bool, set[int]]] = []
+
+        async def __aenter__(self):
+            await original_lock.__aenter__()
+            self.held = True
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            self.held = False
+            self.release_events.append((svc._open_channels_hydrated, set(svc._open_ticket_channels)))
+            return await original_lock.__aexit__(exc_type, exc, tb)
+
+    tracker = _TrackingLock()
+    db._lock = tracker  # type: ignore[assignment]
+
+    # Reset cache state and run hydrate concurrently with finalize
+    svc._open_ticket_channels = set()
+    svc._open_channels_hydrated = False
+    await asyncio.gather(
+        svc.hydrate_open_channels(),
+        svc.finalize_ticket(1, r2.ticket_number, 7002),
+    )
+
+    # First lock release by hydrate_open_channels must already reflect hydrated state
+    assert tracker.release_events[0][0] is True
+    assert svc._open_channels_hydrated is True
+    assert svc._open_ticket_channels == {7001, 7002}
+
+    db._lock = original_lock
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_ticket_transitions_read_channel_before_commit(tmp_path: Path) -> None:
+    db = Database(tmp_path / "tickets_precommit.db")
+    await db.connect()
+    await db.initialize()
+    svc = TicketService(db)
+    await svc.hydrate_open_channels()
+
+    res = await svc.reserve_ticket(1, 500, "support")
+    opened = await svc.finalize_ticket(1, res.ticket_number, 8001)
+    assert svc.is_open_ticket_channel(8001) is True
+
+    # Simulate failure on SELECT channel_id in close/reopen/delete and verify DB status stays unchanged
+    assert db.connection is not None
+    real_execute = db.connection.execute
+
+    async def _fail_select(query: str, parameters=()):
+        if "SELECT channel_id FROM tickets" in query:
+            raise RuntimeError("simulated pre-commit read failure")
+        return await real_execute(query, parameters)
+
+    # 1. close_ticket aborts before UPDATE/commit
+    db.connection.execute = _fail_select  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated pre-commit read failure"):
+        await svc.close_ticket(1, opened.ticket_number, "nope")
+    db.connection.execute = real_execute  # type: ignore[method-assign]
+    assert (await svc.get_ticket(1, opened.ticket_number)).status == "OPEN"  # type: ignore[union-attr]
+    assert svc.is_open_ticket_channel(8001) is True
+
+    # Now close normally, then fail reopen_ticket before UPDATE/commit
+    await svc.close_ticket(1, opened.ticket_number, "ok")
+    assert svc.is_open_ticket_channel(8001) is False
+    db.connection.execute = _fail_select  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated pre-commit read failure"):
+        await svc.reopen_ticket(1, opened.ticket_number)
+    db.connection.execute = real_execute  # type: ignore[method-assign]
+    assert (await svc.get_ticket(1, opened.ticket_number)).status == "CLOSED"  # type: ignore[union-attr]
+    assert svc.is_open_ticket_channel(8001) is False
+
+    # Reopen normally, then fail delete_ticket before UPDATE/commit
+    await svc.reopen_ticket(1, opened.ticket_number)
+    assert svc.is_open_ticket_channel(8001) is True
+    db.connection.execute = _fail_select  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="simulated pre-commit read failure"):
+        await svc.delete_ticket(1, opened.ticket_number)
+    db.connection.execute = real_execute  # type: ignore[method-assign]
+    assert (await svc.get_ticket(1, opened.ticket_number)).status == "OPEN"  # type: ignore[union-attr]
+    assert svc.is_open_ticket_channel(8001) is True
+
+    # Delete normally succeeds and removes from set
+    await svc.delete_ticket(1, opened.ticket_number)
+    assert (await svc.get_ticket(1, opened.ticket_number)).status == "DELETED"  # type: ignore[union-attr]
+    assert svc.is_open_ticket_channel(8001) is False
+
+    await db.close()
