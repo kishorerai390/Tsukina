@@ -37,6 +37,7 @@ class Tickets(commands.Cog):
         self._views_registered = False
 
     async def cog_load(self) -> None:
+        await self.service.hydrate_open_channels()
         if not self._views_registered:
             self.bot.add_view(TicketPanelView(self.service))
             self.bot.add_view(TicketControlView(self.service))
@@ -497,8 +498,13 @@ class Tickets(commands.Cog):
     async def on_message(self, message: discord.Message) -> None:
         if message.guild is None or message.author.bot or not isinstance(message.author, discord.Member):
             return
+        if not self.service.is_open_ticket_channel(message.channel.id):
+            return
         ticket = await self.service.get_ticket_by_channel(message.guild.id, message.channel.id)
-        if ticket is None or ticket.status != "OPEN" or message.author.id == ticket.creator_id:
+        if ticket is None or ticket.status != "OPEN":
+            self.service.discard_open_channel(message.channel.id)
+            return
+        if message.author.id == ticket.creator_id:
             return
         cfg = await self.service.get_config(message.guild.id)
         if is_ticket_staff(message.author, cfg.support_role_id):
