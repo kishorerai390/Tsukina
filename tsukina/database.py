@@ -380,6 +380,31 @@ CREATE TABLE IF NOT EXISTS guild_prefixes (
     updated_by INTEGER,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS logging_configs (
+    guild_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    default_channel_id INTEGER,
+    message_edit_channel_id INTEGER,
+    message_delete_channel_id INTEGER,
+    member_join_channel_id INTEGER,
+    member_leave_channel_id INTEGER,
+    member_ban_channel_id INTEGER,
+    role_channel_id INTEGER,
+    channel_channel_id INTEGER,
+    voice_channel_id INTEGER,
+    moderation_channel_id INTEGER,
+    log_message_edit INTEGER NOT NULL DEFAULT 1,
+    log_message_delete INTEGER NOT NULL DEFAULT 1,
+    log_member_join INTEGER NOT NULL DEFAULT 1,
+    log_member_leave INTEGER NOT NULL DEFAULT 1,
+    log_member_ban INTEGER NOT NULL DEFAULT 1,
+    log_role INTEGER NOT NULL DEFAULT 1,
+    log_channel INTEGER NOT NULL DEFAULT 1,
+    log_voice INTEGER NOT NULL DEFAULT 1,
+    log_moderation INTEGER NOT NULL DEFAULT 1,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 class Database:

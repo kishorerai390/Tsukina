@@ -65,7 +65,7 @@ class Moderation(commands.Cog):
     ) -> int | None:
         assert ctx.guild is not None
         try:
-            return await self.service.create_case(
+            case_id = await self.service.create_case(
                 guild_id=ctx.guild.id,
                 target_id=target_id,
                 moderator_id=ctx.author.id,
@@ -81,6 +81,27 @@ class Moderation(commands.Cog):
                 target_id,
             )
             return None
+
+        logging_cog = self.bot.get_cog("Logging")
+        if logging_cog is not None and callable(getattr(logging_cog, "log_moderation_action", None)):
+            try:
+                await logging_cog.log_moderation_action(
+                    ctx.guild,
+                    case_id=case_id,
+                    action=action,
+                    moderator_id=ctx.author.id,
+                    target_id=target_id,
+                    reason=reason,
+                    duration_seconds=duration_seconds,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to dispatch moderation log (guild=%s case=%s action=%s)",
+                    ctx.guild.id,
+                    case_id,
+                    action,
+                )
+        return case_id
 
     async def _confirm(self, ctx: commands.Context, prompt: str) -> bool:
         view = ConfirmActionView(author_id=ctx.author.id)
