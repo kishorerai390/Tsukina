@@ -405,6 +405,96 @@ CREATE TABLE IF NOT EXISTS logging_configs (
     log_moderation INTEGER NOT NULL DEFAULT 1,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS security_configs (
+    guild_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    alert_channel_id INTEGER,
+    antinuke_enabled INTEGER NOT NULL DEFAULT 0,
+    antiraid_enabled INTEGER NOT NULL DEFAULT 0,
+    antispam_enabled INTEGER NOT NULL DEFAULT 0,
+    antilink_enabled INTEGER NOT NULL DEFAULT 0,
+    antiscam_enabled INTEGER NOT NULL DEFAULT 0,
+    antiphishing_enabled INTEGER NOT NULL DEFAULT 0,
+    antibot_enabled INTEGER NOT NULL DEFAULT 0,
+    antimention_enabled INTEGER NOT NULL DEFAULT 0,
+    antiwebhook_enabled INTEGER NOT NULL DEFAULT 0,
+    permguard_enabled INTEGER NOT NULL DEFAULT 0,
+    verification_enabled INTEGER NOT NULL DEFAULT 0,
+    lockdown_enabled INTEGER NOT NULL DEFAULT 0,
+    antialt_enabled INTEGER NOT NULL DEFAULT 0,
+    options_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS security_whitelist (
+    guild_id INTEGER NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    added_by INTEGER,
+    reason TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, target_type, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS security_incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    module TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    actor_id INTEGER,
+    target_id INTEGER,
+    confidence REAL NOT NULL DEFAULT 0.0,
+    action_taken TEXT NOT NULL DEFAULT 'log',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_security_incidents_guild_created
+ON security_incidents(guild_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS security_lockdowns (
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    original_allow INTEGER NOT NULL DEFAULT 0,
+    original_deny INTEGER NOT NULL DEFAULT 0,
+    locked_by INTEGER,
+    active INTEGER NOT NULL DEFAULT 1,
+    locked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS security_backups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    created_by INTEGER,
+    snapshot_json TEXT NOT NULL DEFAULT '{}',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_security_backups_guild
+ON security_backups(guild_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS security_threat_indicators (
+    guild_id INTEGER NOT NULL,
+    indicator_type TEXT NOT NULL,
+    value TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'high',
+    source TEXT NOT NULL DEFAULT 'manual',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, indicator_type, value)
+);
+
+CREATE TABLE IF NOT EXISTS security_verification_configs (
+    guild_id INTEGER PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    channel_id INTEGER,
+    verified_role_id INTEGER,
+    min_account_age_hours INTEGER NOT NULL DEFAULT 24,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 class Database:
